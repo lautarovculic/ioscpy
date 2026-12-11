@@ -38,10 +38,31 @@
     return self;
 }
 
-- (void)setHostFd:(int)fd writeLock:(NSLock *)lock {
+- (BOOL)claimHostFd:(int)fd writeLock:(NSLock *)lock {
     @synchronized(self) {
+        // Only one session can own the relay: the tweak has a single stream and
+        // the frames have to go somewhere specific. A connection that arrives
+        // while another owns it (the Settings pane during a streaming session)
+        // does its own request/response and never sees frames, which is what it
+        // wants anyway.
+        if (_hostFd >= 0) {
+            return NO;
+        }
         _hostFd = fd;
         _hostLock = lock;
+        return YES;
+    }
+}
+
+- (void)releaseHostFd:(int)fd {
+    @synchronized(self) {
+        // Only the owner may clear it: a session that lost the claim must not
+        // detach the one that won.
+        if (_hostFd == fd) {
+            _hostFd = -1;
+            _hostLock = nil;
+            _videoReliable = NO;
+        }
     }
 }
 

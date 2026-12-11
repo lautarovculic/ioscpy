@@ -30,6 +30,12 @@
 // direction (e.g. clipboard changes) can be relayed. The write lock is the
 // control server's per-connection lock, shared so writes don't interleave with
 // the video pump.
-- (void)setHostFd:(int)fd writeLock:(NSLock *)lock;
+// Take ownership of the host socket that receives video and clipboard frames.
+// Returns NO when another session already owns it, so a second connection cannot
+// steal the relay from the one that is streaming.
+- (BOOL)claimHostFd:(int)fd writeLock:(NSLock *)lock;
+
+// Give ownership back, but only if `fd` is still the owner.
+- (void)releaseHostFd:(int)fd;
 
 @end
