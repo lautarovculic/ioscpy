@@ -252,6 +252,115 @@ fn install_key_monitor(tx: Sender<InputFrame>, clip: Arc<Mutex<ClipState>>) {
 #[cfg(not(target_os = "macos"))]
 fn install_key_monitor(_tx: Sender<InputFrame>, _clip: Arc<Mutex<ClipState>>) {}
 
+/// Clicks the Mac delivered since the last frame, in order.
+///
+/// minifb is poll based: it drains every pending `NSEvent` inside `update()` and
+/// only then leaves `get_mouse_down()` reflecting the *final* state. A quick tap
+/// produces `mouseDown` and `mouseUp` in the same drain, so a frame that polls
+/// afterwards sees the button already up and the tap disappears; only a press
+/// held across a frame boundary ever registers. That is why a trackpad tap needs
+/// physical pressure (which holds the press longer) while dragging works fine.
+///
+/// This monitor records the edges as they arrive instead of sampling a level.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ClickQueue {
+    events: Mutex<Vec<ClickEvent>>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+enum ClickEvent {
+    Down(f32, f32),
+    Up(f32, f32),
+}
+
+#[cfg(target_os = "macos")]
+impl ClickQueue {
+    fn push(&self, event: ClickEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn drain(&self) -> Vec<ClickEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+/// The queue the macOS monitor fills. Only macOS has a producer, so the static (and
+/// the whole click path in pump_input) is macOS-only.
+#[cfg(target_os = "macos")]
+static CLICKS: std::sync::OnceLock<Arc<ClickQueue>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn click_queue() -> Arc<ClickQueue> {
+    CLICKS
+        .get_or_init(|| Arc::new(ClickQueue::default()))
+        .clone()
+}
+
+/// Watch the window's own press/release events and queue them for `pump_input`.
+///
+/// A local monitor runs before the event is dispatched, so these edges are
+/// recorded even though minifb will clear the button state a moment later. The
+/// event is passed through untouched: the window still needs its normal handling.
+#[cfg(target_os = "macos")]
+fn install_click_monitor() {
+    use block::ConcreteBlock;
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    const NS_EVENT_MASK_LEFT_DOWN: u64 = 1 << 1;
+    const NS_EVENT_MASK_LEFT_UP: u64 = 1 << 2;
+
+    let queue = click_queue();
+    let handler = ConcreteBlock::new(move |event: *mut Object| -> *mut Object {
+        unsafe {
+            // 1 = NSEventTypeLeftMouseDown, 4 = NSEventTypeLeftMouseUp.
+            let kind: u64 = msg_send![event, type];
+            let is_down = match kind {
+                1 => true,
+                4 => false,
+                _ => return event,
+            };
+            // locationInWindow is bottom-left origin; the touch mapping wants
+            // top-left. Flip using the same content height minifb uses for its
+            // own mouse position, so both paths agree to the pixel.
+            let point: cocoa::foundation::NSPoint = msg_send![event, locationInWindow];
+            let window: *mut Object = msg_send![event, window];
+            let height: f64 = if window.is_null() {
+                0.0
+            } else {
+                const TITLED: u64 = 1 << 0;
+                let frame: cocoa::foundation::NSRect = msg_send![window, frame];
+                let content: cocoa::foundation::NSRect = msg_send![
+                    class!(NSWindow),
+                    contentRectForFrameRect: frame
+                    styleMask: TITLED
+                ];
+                content.size.height
+            };
+            let x = point.x as f32;
+            let y = (height - point.y as f64) as f32;
+            queue.push(if is_down {
+                ClickEvent::Down(x, y)
+            } else {
+                ClickEvent::Up(x, y)
+            });
+        }
+        event
+    });
+    let handler = handler.copy();
+    unsafe {
+        let _: *mut Object = msg_send![class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: NS_EVENT_MASK_LEFT_DOWN | NS_EVENT_MASK_LEFT_UP
+            handler: &*handler];
+    }
+    std::mem::forget(handler);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_click_monitor() {}
+
 /// Forwards typed characters from minifb's input callback to the device as text.
 /// It tracks Ctrl from the same key-event stream (via `set_key_state`) and drops
 /// characters while Ctrl is held, so a shortcut like Ctrl+C isn't also typed. This
@@ -633,6 +742,8 @@ pub fn run_window(
     let mut window = open_window(title, win_w, win_h)?;
     let clip = Arc::new(Mutex::new(ClipState::default()));
     install_key_monitor(input_tx.clone(), clip.clone());
+    // Must be installed before the loop runs so the first tap is captured too.
+    install_click_monitor();
     attach_text_input(&mut window, &input_tx);
 
     let mut current = first;
@@ -787,6 +898,28 @@ struct InputCtx<'a> {
 /// starts in the sidebar strip, a button action. Keyboard shortcuts are
 /// handled separately by the event monitor.
 fn pump_input(window: &Window, frame: &DecodedFrame, state: &mut InputState, ctx: &InputCtx) {
+    // macOS delivers real edges through the click monitor, so a tap shorter than
+    // a frame is still a tap. Everywhere else the polled button state is all
+    // minifb gives us, and holding still works there.
+    #[cfg(target_os = "macos")]
+    {
+        let queue = click_queue();
+        let events = queue.drain();
+        if !events.is_empty() {
+            for event in events {
+                match event {
+                    ClickEvent::Down(x, y) => begin_press((x, y), frame, state, ctx),
+                    ClickEvent::Up(x, y) => end_press((x, y), state, ctx),
+                }
+            }
+            // The edges are the whole story for this frame: never also fall
+            // through to the polled path below, or a press would be reported
+            // twice (once from the edge, once from the sample). Moves during a
+            // drag arrive on later frames, where the queue is empty.
+            return;
+        }
+    }
+
     let down = window.get_mouse_down(MouseButton::Left);
 
     if !down {
@@ -830,6 +963,24 @@ fn pump_input(window: &Window, frame: &DecodedFrame, state: &mut InputState, ctx
     handle_fresh_press(pos, frame, state, ctx);
 }
 
+/// Finish the current press: lift the finger, or release a sidebar button.
+#[cfg(target_os = "macos")]
+/// Always uses the last known position so a release outside the window still
+/// closes the stroke.
+fn end_press(_pos: (f32, f32), state: &mut InputState, ctx: &InputCtx) {
+    if state.touching {
+        send_touch(ctx.tx, TouchPhase::Up, state.last.0, state.last.1);
+        state.touching = false;
+    }
+    state.sidebar_down = None;
+}
+
+/// Start a press at `pos`: a touch-down on the screen, or a sidebar action.
+#[cfg(target_os = "macos")]
+fn begin_press(pos: (f32, f32), frame: &DecodedFrame, state: &mut InputState, ctx: &InputCtx) {
+    handle_fresh_press(pos, frame, state, ctx);
+}
+
 /// A press that wasn't already tracked as a touch or a held button: route it
 /// to a touch-down or a sidebar button depending on where it landed.
 fn handle_fresh_press(
@@ -851,6 +1002,9 @@ fn handle_fresh_press(
 }
 
 fn send_touch(tx: &Sender<InputFrame>, phase: TouchPhase, x: f32, y: f32) {
+    // Under --debug this is the quickest way to tell a lost click (no DOWN at
+    // all) from a mis-mapped one (DOWN at the wrong coordinates).
+    crate::debug!("touch {:?} at {:.3}, {:.3}", phase, x, y);
     let _ = tx.send(InputFrame::new(
         MessageType::InputTouch,
         protocol::encode_touch(phase, 0, x, y),
@@ -871,6 +1025,47 @@ fn wait_for_first_frame(frames: &FrameSlot, stop: &Arc<AtomicBool>) -> Option<De
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applying the queue exactly once per frame is what makes a tap one DOWN
+    /// and one UP. If the polled fallback ran on the same frame the touch would
+    /// be reported twice, which shows up on the device as a double tap.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tap_events_are_not_replayed() {
+        let queue = ClickQueue::default();
+        queue.push(ClickEvent::Down(1.0, 2.0));
+        queue.push(ClickEvent::Up(1.0, 2.0));
+        assert_eq!(queue.drain().len(), 2);
+        assert!(queue.drain().is_empty());
+
+        queue.push(ClickEvent::Down(3.0, 4.0));
+        queue.push(ClickEvent::Up(3.0, 4.0));
+        assert_eq!(queue.drain().len(), 2);
+    }
+
+    /// The bug this guards: minifb drains every pending event inside one
+    /// `update()`, so a quick tap leaves the polled button at "up" and the whole
+    /// click vanishes. The queue has to hand over both edges in order instead.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sub_frame_tap_yields_both_edges() {
+        let queue = ClickQueue::default();
+        queue.push(ClickEvent::Down(10.0, 20.0));
+        queue.push(ClickEvent::Up(10.0, 20.0));
+
+        let events = queue.drain();
+        assert_eq!(
+            events.len(),
+            2,
+            "a tap shorter than a frame must not be lost"
+        );
+        assert!(matches!(events[0], ClickEvent::Down(x, y) if x == 10.0 && y == 20.0));
+        assert!(matches!(events[1], ClickEvent::Up(..)));
+        assert!(
+            queue.drain().is_empty(),
+            "draining must not replay the same tap"
+        );
+    }
 
     #[test]
     fn fast_scaler_fills_content_and_leaves_letterbox_clear() {

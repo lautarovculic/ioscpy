@@ -1,8 +1,9 @@
-//! ioscpy: mirror and control a jailbroken iPhone from macOS over USB.
+//! ioscpy: mirror and control a jailbroken iPhone over USB or Wi-Fi.
 //!
 //! With no arguments it picks the single attached device, sets up the USB link,
-//! handshakes with the daemon, and opens the session. Flags only pick a device
-//! or turn on diagnostics.
+//! handshakes with the daemon, and opens the session. `--wifi` (or `--host`)
+//! swaps the USB forward for a network one; everything above the transport is
+//! identical. Flags only pick a device, pick a transport, or turn on diagnostics.
 
 mod cli;
 mod clipboard;
@@ -15,15 +16,18 @@ mod installer;
 mod keyboard;
 mod logging;
 mod mouse;
+mod pairing;
 mod platform;
 mod protocol;
 mod record;
 mod sidebar;
+mod transport;
 mod update;
 mod usbmux;
 mod video;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland_compat;
+mod wifi;
 mod window;
 
 use std::net::TcpStream;
@@ -59,20 +63,102 @@ fn run(cli: &Cli) -> Result<()> {
     if cli.list {
         return cmd_list();
     }
+    if let Some(mode) = cli.wifi_mode.clone() {
+        return cmd_wifi_mode(cli, &mode);
+    }
     cmd_connect(cli)
+}
+
+/// `--wifi-mode on|off`: flip the phone's network listener over the loopback
+/// socket, which in practice means the cable.
+///
+/// It always takes the USB path even when the Wi-Fi flags are set: asking a host
+/// that may only be reachable *because* the listener is open to close that same
+/// listener is a good way to lose the phone mid-toggle.
+fn cmd_wifi_mode(cli: &Cli, mode: &str) -> Result<()> {
+    let enable = match mode.trim().to_ascii_lowercase().as_str() {
+        "on" | "enable" | "true" | "1" => true,
+        "off" | "disable" | "false" | "0" => false,
+        other => bail!("--wifi-mode takes `on` or `off`, not `{other}`"),
+    };
+
+    // Force the USB path regardless of the Wi-Fi flags.
+    let mut usb_cli = cli.clone();
+    usb_cli.wifi = false;
+    usb_cli.host = None;
+    usb_cli.wifi_mode = None;
+    if usb_cli.addr.is_some() {
+        // --addr is the raw go-directly-to-a-socket escape hatch (a forward the
+        // user set up by hand, an SSH tunnel, a test daemon). It is still a
+        // loopback connection to ioscpyd, which is all this command needs, and
+        // refusing it would only make the toggle untestable without a cable.
+        info!("sending the Wi-Fi change over --addr");
+    }
+
+    // With --addr there is no device to resolve: the socket is the whole story.
+    // Mutable so a rejected pairing code can be replaced by one typed in.
+    let mut target = if usb_cli.addr.is_some() {
+        None
+    } else {
+        Some(transport::Target::resolve(&usb_cli)?)
+    };
+    let port = cli.port.unwrap_or(protocol::DEFAULT_PORT);
+    let mut forward: Option<transport::Forward> = None;
+    let mut stream = establish(&usb_cli, port, target.as_ref(), &mut forward)?;
+    stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(8))).ok();
+
+    // The handshake already refuses a daemon whose protocol version differs
+    // (protocol::read_frame rejects it before we get here), so reaching this point
+    // means the daemon understands WIFI_MODE.
+    let _ack = handshake(&mut stream, target.as_mut())?;
+
+    protocol::write_frame(
+        &mut stream,
+        protocol::MessageType::WifiMode,
+        protocol::CHANNEL_CONTROL,
+        0,
+        &[enable as u8],
+    )?;
+
+    // Wait for the daemon's ack (a LOG line) or an error.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let frame = match protocol::read_frame(&mut stream) {
+            Ok(f) => f,
+            Err(e) => bail!("the phone didn't confirm the change: {e}"),
+        };
+        match frame.message_type() {
+            Some(protocol::MessageType::Log) => {
+                if let Ok(log) = serde_json::from_slice::<protocol::LogMessage>(&frame.payload) {
+                    println!("{}", log.message);
+                }
+                if enable {
+                    println!("Wi-Fi is on for this phone.");
+                    println!(
+                        "Start a session with `ioscpy --wifi`; pair with the code from \
+`ioscpyctl wifi pair` on the device."
+                    );
+                } else {
+                    println!("Wi-Fi is off for this phone; USB still works.");
+                }
+                return Ok(());
+            }
+            Some(protocol::MessageType::Error) => {
+                if let Ok(e) = serde_json::from_slice::<protocol::DaemonError>(&frame.payload) {
+                    bail!("the phone refused the change: {}", e.message);
+                }
+                bail!("the phone refused the change");
+            }
+            _ => continue,
+        }
+    }
+    bail!("the phone didn't confirm the change in time")
 }
 
 /// Print attached devices, one per line.
 fn cmd_list() -> Result<()> {
-    let devices = device::list_devices()?;
-    if devices.is_empty() {
-        println!("No devices attached.");
-        return Ok(());
-    }
-    for d in &devices {
-        println!("{}", d.summary());
-    }
-    Ok(())
+    transport::list_all()
 }
 
 /// Default flow: open the device window and keep it live. All the networking runs
@@ -99,7 +185,12 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = stop.clone();
-        let _ = ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed));
+        let _ = ctrlc::set_handler(move || {
+            stop.store(true, Ordering::Relaxed);
+            // The pairing prompt is a blocking read in the middle of the run; it
+            // can only see Ctrl-C through this flag (see transport::PROMPT_CANCEL).
+            transport::PROMPT_CANCEL.store(true, Ordering::Relaxed);
+        });
     }
 
     // Handshake-only diagnostic path, no window.
@@ -181,15 +272,27 @@ fn run_connection_loop(
     input_rx: Option<mpsc::Receiver<input::InputFrame>>,
     clip_in: Option<mpsc::Sender<String>>,
 ) -> Result<()> {
+    // Resolve the device and transport once. A reconnect then reuses the same
+    // target instead of re-browsing for the phone (and, over Wi-Fi, instead of
+    // asking for the pairing code again).
+    let mut target = match (&cli.addr, transport::Target::resolve(cli)) {
+        (Some(_), _) => None, // --addr talks to a socket, no device is involved
+        (None, Ok(t)) => Some(t),
+        (None, Err(e)) => return Err(e),
+    };
+    if let Some(t) = &target {
+        info!("connecting over {}, {}", t.transport.name(), t.udid);
+    }
+
     let mut first = true;
     // Counts the files a single `--record` run has written, so a reconnect picks
     // up in a new file instead of overwriting the one the dropped session left.
     let mut record_session = 0usize;
     while !stop.load(Ordering::Relaxed) {
         // The forward has to outlive the session, so keep it in scope here.
-        let mut forward: Option<usbmux::UsbForward> = None;
+        let mut forward: Option<transport::Forward> = None;
 
-        let mut stream = match establish(cli, port, &mut forward) {
+        let mut stream = match establish(cli, port, target.as_ref(), &mut forward) {
             Ok(s) => s,
             Err(e) => {
                 if cli.addr.is_some() {
@@ -209,13 +312,34 @@ fn run_connection_loop(
         stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(8))).ok();
 
-        let ack = match protocol::handshake(&mut stream, HOST_VERSION) {
+        let ack = match handshake(&mut stream, target.as_mut()) {
             Ok(ack) => ack,
+            // A code typed in at the prompt was accepted, but on the connection
+            // the prompt opened, not this one. Reconnect and go straight back
+            // through the handshake, which now presents the code it just saved.
+            Err(e)
+                if e.downcast_ref::<transport::RetryWithNewConnection>()
+                    .is_some() =>
+            {
+                info!("pairing code accepted, reconnecting");
+                continue;
+            }
             Err(e) => {
-                if cli.addr.is_some() {
-                    return Err(anyhow::Error::new(e).context("handshake with ioscpyd failed"));
+                // A handshake that was refused cannot succeed on a retry: the
+                // pairing code is wrong, or the two sides speak different
+                // protocols. Looping would just hide the explanation behind
+                // repeated warnings.
+                //
+                // Ctrl-C during the pairing prompt means "stop", so it ends the run
+                // too. Without this the loop would print the error and ask again,
+                // which is the opposite of what cancelling asked for.
+                if cli.addr.is_some()
+                    || is_permanent_handshake_failure(&e)
+                    || transport::PROMPT_CANCEL.load(Ordering::Relaxed)
+                {
+                    return Err(e);
                 }
-                warn!("handshake failed: {e}");
+                warn!("{e:#}");
                 if !reconnect_wait(stop) {
                     break;
                 }
@@ -319,25 +443,28 @@ fn recording_path(base: &Path, session: usize) -> PathBuf {
 
 /// Connect, stream, save the first frame's JPEG to `path`, then exit.
 fn cmd_snapshot(cli: &Cli, port: u16, path: &str) -> Result<()> {
-    let mut forward: Option<usbmux::UsbForward> = None;
-    let mut stream = establish(cli, port, &mut forward)?;
+    let mut forward: Option<transport::Forward> = None;
+    let mut target = transport_target(cli)?;
+    let mut stream = establish(cli, port, target.as_ref(), &mut forward)?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(8))).ok();
 
-    let ack =
-        protocol::handshake(&mut stream, HOST_VERSION).context("handshake with ioscpyd failed")?;
+    let ack = handshake(&mut stream, target.as_mut())?;
     health::print_capabilities(&ack);
     if ack.capabilities.stream_backends.is_empty() {
         warn!("the phone side isn't fully up yet, so the screen might not show. Respring the phone (or reinstall ioscpy from Sileo) and reconnect.");
     }
 
+    // Always ask for MJPEG: a snapshot is a file, and a JPEG is what a file can
+    // hold. Requesting H.264 here (as an empty payload used to do) handed the loop
+    // an H.264 frame that isn't a valid image, so the "saved" file was unopenable.
     protocol::write_frame(
         &mut stream,
         protocol::MessageType::StartStream,
         protocol::CHANNEL_CONTROL,
         0,
-        &[],
+        &[protocol::VIDEO_CODEC_MJPEG],
     )?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -347,7 +474,14 @@ fn cmd_snapshot(cli: &Cli, port: u16, path: &str) -> Result<()> {
         }
         let frame = protocol::read_frame(&mut stream)?;
         if frame.message_type() == Some(protocol::MessageType::VideoFrame) {
-            if let Some((w, h, _, jpeg)) = protocol::parse_video_payload(&frame.payload) {
+            if let Some((w, h, flags, data)) = protocol::parse_video_payload(&frame.payload) {
+                if flags & protocol::VIDEO_FLAG_H264 != 0 {
+                    // The daemon answered with H.264 anyway (it honors the codec
+                    // byte, but don't trust it blindly): a screenshot has to be an
+                    // image, so keep reading rather than writing a broken file.
+                    continue;
+                }
+                let jpeg = data;
                 std::fs::write(path, jpeg).with_context(|| format!("could not write {path}"))?;
                 println!("saved {w}x{h} frame ({} bytes) to {path}", jpeg.len());
                 let _ = protocol::write_frame(
@@ -365,14 +499,14 @@ fn cmd_snapshot(cli: &Cli, port: u16, path: &str) -> Result<()> {
 
 /// Stream for `secs` seconds with no window and print the numbers.
 fn cmd_bench(cli: &Cli, port: u16, secs: u64) -> Result<()> {
-    let mut forward: Option<usbmux::UsbForward> = None;
-    let mut stream = establish(cli, port, &mut forward)?;
+    let mut forward: Option<transport::Forward> = None;
+    let mut target = transport_target(cli)?;
+    let mut stream = establish(cli, port, target.as_ref(), &mut forward)?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    let ack =
-        protocol::handshake(&mut stream, HOST_VERSION).context("handshake with ioscpyd failed")?;
+    let ack = handshake(&mut stream, target.as_mut())?;
     if ack.capabilities.stream_backends.is_empty() {
         warn!("the phone side isn't fully up yet, so the screen might not show. Respring the phone (or reinstall ioscpy from Sileo) and reconnect.");
     }
@@ -487,13 +621,14 @@ fn cmd_bench(cli: &Cli, port: u16, secs: u64) -> Result<()> {
 
 /// Send one system action and report whether the stream survives it.
 fn cmd_action(cli: &Cli, port: u16, code: u16) -> Result<()> {
-    let mut forward: Option<usbmux::UsbForward> = None;
-    let mut stream = establish(cli, port, &mut forward)?;
+    let mut forward: Option<transport::Forward> = None;
+    let mut target = transport_target(cli)?;
+    let mut stream = establish(cli, port, target.as_ref(), &mut forward)?;
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_secs(6))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(6))).ok();
 
-    let ack = protocol::handshake(&mut stream, HOST_VERSION).context("handshake failed")?;
+    let ack = handshake(&mut stream, target.as_mut())?;
     println!("input backends: {:?}", ack.capabilities.input_backends);
     protocol::write_frame(
         &mut stream,
@@ -546,33 +681,63 @@ fn cmd_action(cli: &Cli, port: u16, code: u16) -> Result<()> {
     Ok(())
 }
 
-/// Open the transport for one connection attempt. Stashes the USB forward (if any)
-/// in `forward_slot` so the caller can keep it alive for the session.
+/// Resolve the device/transport for the one-shot diagnostic commands, which park
+/// the target on the stack rather than keeping it across reconnects.
+fn transport_target(cli: &Cli) -> Result<Option<transport::Target>> {
+    if cli.addr.is_some() {
+        return Ok(None);
+    }
+    transport::Target::resolve(cli).map(Some)
+}
+
+/// Open the transport for one connection attempt. Stashes the forward in
+/// `forward_slot` so the caller can keep it alive for the session.
 fn establish(
     cli: &Cli,
     port: u16,
-    forward_slot: &mut Option<usbmux::UsbForward>,
+    target: Option<&transport::Target>,
+    forward_slot: &mut Option<transport::Forward>,
 ) -> Result<TcpStream> {
     if let Some(addr) = &cli.addr {
         info!("connecting directly to {addr}");
         return TcpStream::connect(addr).with_context(|| format!("could not connect to {addr}"));
     }
 
-    let devices = device::list_devices()?;
-    let dev = device::select_device(devices, cli.device.as_deref())?;
-    info!(
-        "device {}, {} (iOS {})",
-        dev.udid, dev.product_type, dev.ios_version
-    );
-    let forward = usbmux::UsbForward::start(&dev.udid, port)
-        .context("couldn't set up the USB link to the iPhone")?;
-    debug!(
-        "usbmux 127.0.0.1:{} -> device :{}",
-        forward.local_port, forward.device_port
-    );
-    let stream = forward.connect()?;
+    let target = target.context("no device to connect to")?;
+    let (forward, stream) = target.establish(port)?;
     *forward_slot = Some(forward);
     Ok(stream)
+}
+
+/// Handshake, presenting the Wi-Fi pairing code when the transport needs one.
+fn handshake(
+    stream: &mut TcpStream,
+    target: Option<&mut transport::Target>,
+) -> Result<protocol::HelloAck> {
+    match target {
+        Some(target) => transport::handshake(stream, target, HOST_VERSION),
+        None => protocol::handshake(stream, HOST_VERSION, None).map_err(anyhow::Error::new),
+    }
+}
+
+/// Whether a handshake failure will reproduce identically on the next attempt.
+///
+/// Matched on the daemon's error code, not on message text: the text is translated,
+/// so string matching would silently stop working in another language.
+fn is_permanent_handshake_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<protocol::ProtocolError>(),
+            Some(protocol::ProtocolError::Daemon { code, .. })
+                if code == "PAIRING_REQUIRED" || code == "BAD_TOKEN"
+                    || code == "BAD_HANDSHAKE"
+        )
+    }) || e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<protocol::ProtocolError>(),
+            Some(protocol::ProtocolError::BadVersion(_))
+        )
+    })
 }
 
 /// The protocol version must match. A different build version is just noted under
@@ -611,10 +776,17 @@ fn reconnect_wait(stop: &Arc<AtomicBool>) -> bool {
 fn print_debug_header(cli: &Cli) {
     eprintln!("ioscpy {HOST_VERSION}");
     eprintln!("os     {}", platform::os_version());
+    let transport = match (&cli.addr, cli.wifi || cli.host.is_some()) {
+        (Some(addr), _) => format!("direct to {addr}"),
+        (None, true) => "Wi-Fi".to_string(),
+        (None, false) => "USB".to_string(),
+    };
+    eprintln!("link   {transport}");
     eprintln!(
         "target {}",
         cli.addr
             .clone()
+            .or_else(|| cli.host.clone())
             .or_else(|| cli.device.clone())
             .unwrap_or_else(|| "auto (single attached device)".to_string())
     );

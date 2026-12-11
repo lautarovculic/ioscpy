@@ -7,9 +7,10 @@ use clap::Parser;
 #[command(
     name = "ioscpy",
     version,
-    about = "Mirror and control a jailbroken iPhone from macOS over USB",
-    long_about = "ioscpy mirrors and controls a jailbroken iPhone from macOS over USB.\n\
+    about = "Mirror and control a jailbroken iPhone over USB or Wi-Fi",
+    long_about = "ioscpy mirrors and controls a jailbroken iPhone over USB or Wi-Fi.\n\
                   Run with no arguments to auto-connect the single attached device.\n\
+                  Pass --wifi (or --host) to reach the phone over the network instead.\n\
                   All core features (screen, mouse, keyboard, clipboard, shortcuts,\n\
                   orientation, reconnect) are enabled by default."
 )]
@@ -21,6 +22,29 @@ pub struct Cli {
     /// List attached compatible devices and exit.
     #[arg(long)]
     pub list: bool,
+
+    /// Connect over Wi-Fi instead of the USB cable. The phone must have Wi-Fi
+    /// enabled in ioscpy on the device (`ioscpyctl wifi on`) and sit on the same
+    /// network; the pairing code is asked for once and remembered.
+    #[arg(long)]
+    pub wifi: bool,
+
+    /// Address of the iPhone to reach over Wi-Fi, e.g. 192.168.1.42 or
+    /// [fe80::1]:27183. Implies --wifi. Without it, the phone is found by
+    /// browsing for the record iOS advertises.
+    #[arg(long, value_name = "ADDR")]
+    pub host: Option<String>,
+
+    /// The Wi-Fi pairing code set on the phone (Settings > ioscpy, or
+    /// `ioscpyctl wifi pair` over SSH). Only needed the first time; it is
+    /// remembered per device.
+    #[arg(long, value_name = "CODE")]
+    pub code: Option<String>,
+
+    /// Turn the phone's Wi-Fi listener on or off from here, then exit. Needs a
+    /// USB connection to send the command over.
+    #[arg(long, value_name = "on|off")]
+    pub wifi_mode: Option<String>,
 
     /// Print full diagnostics (host/device versions, transport, backends).
     #[arg(long)]

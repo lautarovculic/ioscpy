@@ -38,6 +38,31 @@ pub fn cache_dir() -> Option<PathBuf> {
     }
 }
 
+pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let mut p = PathBuf::from(home);
+        p.push("Library/Application Support/ioscpy");
+        let _ = std::fs::create_dir_all(&p);
+        Some(p)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut p = if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+            PathBuf::from(x)
+        } else {
+            let home = std::env::var_os("HOME")?;
+            let mut h = PathBuf::from(home);
+            h.push(".config");
+            h
+        };
+        p.push("ioscpy");
+        let _ = std::fs::create_dir_all(&p);
+        Some(p)
+    }
+}
+
 pub fn os_version() -> String {
     #[cfg(target_os = "macos")]
     let (cmd, args): (&str, &[&str]) = ("sw_vers", &["-productVersion"]);

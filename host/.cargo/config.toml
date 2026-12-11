@@ -1,0 +1,8 @@
+# `objc` 0.2's msg_send!/class! macros expand to `cfg(feature = "cargo-clippy")`.
+# No such feature exists in this crate, so recent rustc reports "unexpected cfg
+# condition value: cargo-clippy" once per macro use, which `-D warnings` turns into
+# dozens of errors in the macOS-only files. The condition comes from the
+# dependency's macro expansion, not from code here, so the fix belongs in the build
+# config: declare the value expected and rustc stops warning.
+[build]
+rustflags = ['--check-cfg=cfg(feature, values("cargo-clippy"))']

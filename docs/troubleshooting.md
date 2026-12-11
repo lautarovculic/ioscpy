@@ -2,10 +2,61 @@
 
 ## `ioscpy --list` reports no devices
 
-The device is not visible to usbmux. Verify the cable, unlock the iPhone, accept the
-trust prompt, and confirm that `idevice_id -l` lists the device. ioscpy deduplicates
-the USB and network entries for a single device. If `idevice_id` is not present,
-install the USB tools with `brew install libimobiledevice`.
+The device is not visible to usbmuxd (USB) or to the network mux (Wi-Fi). Verify the
+cable, unlock the iPhone, accept the trust prompt, and confirm that `idevice_id -l`
+lists the device. A Wi-Fi-only phone shows up when `idevice_id -n` lists it and Wi-Fi
+is enabled in ioscpy on the device. If `idevice_id` is not present, install the USB
+tools with `brew install libimobiledevice`.
+
+## `--wifi` reports the iPhone isn't reachable over Wi-Fi
+
+Wi-Fi has to be turned on at both ends, and the failure is usually one of these:
+
+- Wi-Fi isn't enabled for ioscpy on the phone. Over SSH, `ioscpyctl wifi on`; it
+  prints the pairing code and restarts the daemon with the network listener.
+- The phone and the host aren't on the same network, or the phone is asleep with
+  Wi-Fi off.
+- The phone is listed but the forward fails: on Linux and Windows the network mux is
+  missing or not running. usbmuxd only knows about USB, so install `netmuxd`, pair
+  the phone with it once over Wi-Fi, and keep it running. `idevice_id -n` should then
+  print the UDID; if it prints nothing, discovery can't see the phone.
+
+Run `ioscpy --list`: the phone appears as `[Wi-Fi]` once the network side is up.
+
+If discovery is the problem rather than the phone, skip it entirely and connect
+straight to the address:
+
+```bash
+ioscpy --host 192.168.1.42 --code <CODE>
+```
+
+That path uses no mux and no `iproxy`: the daemon's network listener is dual stack,
+so a plain TCP connection to the phone's LAN address is enough.
+
+## The ioscpy row is missing from Settings, or the pane is empty
+
+The pane is a PreferenceLoader bundle. If Settings was open while the package was
+installed, force-quit Settings and reopen it so PreferenceLoader rescans. If the row
+is still missing, check that both halves are installed:
+
+```bash
+ls /var/jb/Library/PreferenceLoader/Preferences/ioscpy.plist
+ls /var/jb/Library/PreferenceBundles/IOSCPYPrefs.bundle/Info.plist
+```
+
+A missing entry means PreferenceLoader or the package is incomplete; reinstall from
+your Sileo or Zebra repo. An empty pane with the row present means the bundle failed
+to load, which `idevicesyslog | grep IOSCPY` shows.
+
+## `PAIRING_REQUIRED` over Wi-Fi
+
+The network listener only answers a peer that presents the phone's pairing code.
+Read the current code with `ioscpyctl wifi pair` over SSH, then start ioscpy with
+`--code <CODE>`. It is remembered after the first successful connection.
+
+If a code that used to work stops working, it was rotated on the phone
+(`ioscpyctl wifi rotate-pair`). ioscpy drops a remembered code the phone rejects, so
+the next launch asks again instead of retrying a dead one.
 
 ## The device is connected but the daemon does not respond
 
@@ -28,6 +79,13 @@ roothide location.
 (`brew install libimobiledevice`) and that no other process holds the port. ioscpy
 selects a free local port automatically, so this condition usually indicates that the
 device has disconnected from the USB bus. Reconnect it.
+
+## "couldn't set up the Wi-Fi link to the iPhone"
+
+`iproxy -n` failed to establish the network forward. ioscpy prints whatever the
+forwarder said, which is usually `Connection refused`: the network mux could not see
+the device. Check `idevice_id -n`, confirm the phone is unlocked and on the same
+network, and confirm Wi-Fi is enabled for ioscpy on the device.
 
 ## The screen renders but input has no effect
 

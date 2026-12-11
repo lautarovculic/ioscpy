@@ -27,6 +27,15 @@ pub fn print_capabilities(ack: &HelloAck) {
         ack.daemon_version, ack.protocol_version
     );
     println!("  device      {}  (iOS {})", c.device_model, c.ios_version);
+    // The transport belongs with the device line: with both a cable and Wi-Fi
+    // available, which one is actually carrying this session is the first thing
+    // worth knowing when something feels slow (or unexpectedly fast).
+    let link = match c.transport.as_str() {
+        "wifi" => "Wi-Fi",
+        "usb" => "USB",
+        _ => "unknown",
+    };
+    println!("  link        {link}");
     println!(
         "  jailbreak   {} (prefix {})",
         c.jailbreak_layout,
@@ -62,6 +71,7 @@ enum Incoming {
 ///
 /// A separate thread does the blocking reads while this thread drives the keepalive
 /// and watches the pong deadline, so a silently dead peer still gets noticed.
+#[allow(clippy::too_many_arguments)]
 pub fn run_session(
     stream: TcpStream,
     stop: Arc<AtomicBool>,
@@ -287,7 +297,7 @@ pub fn run_session(
                 Some(MessageType::ClipboardChanged) => {
                     // [flags:u8][utf8]; hand the text to the window thread, which
                     // owns the pasteboard and sync bookkeeping (and the main thread).
-                    if let (Some(tx), true) = (clip_in, frame.payload.len() >= 1) {
+                    if let (Some(tx), true) = (clip_in, !frame.payload.is_empty()) {
                         let text = String::from_utf8_lossy(&frame.payload[1..]).into_owned();
                         let _ = tx.send(text);
                     }
