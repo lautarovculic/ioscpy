@@ -1,5 +1,3 @@
-THEOS_DEVICE_IP=192.168.0.219
-THEOS_DEVICE_PORT=22
 # Package scheme. It decides the install prefix, the linked libraries, and the
 # architecture:
 #
