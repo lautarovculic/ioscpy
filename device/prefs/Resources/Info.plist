@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>ioscpy</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.ioscpy.prefs</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>IOSCPYPrefs</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.2.0</string>
+	<key>CFBundleExecutable</key>
+	<string>IOSCPYPrefs</string>
+	<key>NSPrincipalClass</key>
+	<string>IOSCPYRootListController</string>
+	<!-- Rewritten per scheme at build time: PreferenceLoader skips a bundle whose
+	     MinimumOSVersion is above the running OS, so a hardcoded value makes the
+	     row disappear entirely rather than degrading. See prefs/Makefile. -->
+	<key>MinimumOSVersion</key>
+	<string>13.0</string>
+</dict>
+</plist>
