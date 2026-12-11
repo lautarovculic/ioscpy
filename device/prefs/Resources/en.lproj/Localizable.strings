@@ -1,0 +1,64 @@
+/* ioscpy Settings pane, English.
+ *
+ * Keys are stable identifiers, never English text, so a translation can't silently
+ * break because someone reworded a label. Every user-visible string in
+ * IOSCPYRootListController.mm goes through IOSCPYLocalized() in Localization.h.
+ */
+
+/* Row labels */
+"WIFI_SECTION" = "Wi-Fi";
+"ENABLE_WIFI" = "Enable Wi-Fi";
+"STATUS" = "Status";
+"PAIRING_CODE" = "Pairing code";
+"NEW_PAIRING_CODE" = "New pairing code";
+"CONNECTION_SECTION" = "Connection";
+"DAEMON" = "Daemon";
+"DEVICE" = "Device";
+"TWEAK" = "Tweak";
+
+/* Wi-Fi section footer */
+"WIFI_FOOTER" = "Lets this iPhone be mirrored and controlled over the network instead of the USB cable. Off by default: while it is on, the daemon listens on the network for hosts that know the pairing code.";
+
+/* Status values */
+"STATUS_DAEMON_DOWN" = "Daemon not running";
+"STATUS_OFF" = "Off (USB only)";
+"STATUS_LISTENING" = "Listening for hosts";
+"STATUS_SAVED_ONLY" = "Saved, restart daemon to apply";
+
+/* Connection values */
+"DAEMON_RUNNING" = "running";
+"DAEMON_WITH_PROTOCOL" = "%@ (protocol %ld)";
+"DEVICE_UNKNOWN" = "unknown";
+"DEVICE_WITH_INJECTION" = "%@, %@";
+"INJECTION_UNKNOWN" = "unknown injection";
+"TWEAK_LOADED" = "loaded";
+"TWEAK_MISSING" = "not loaded (respring)";
+"VALUE_PLACEHOLDER" = "…";
+
+/* Status note (group footer) */
+"NOTE_WIFI_OFF" = "Wi-Fi is off; the USB cable still works.";
+"NOTE_WIFI_SAVED_ONLY" = "Wi-Fi is saved but not listening. Restart the daemon to apply it.";
+"NOTE_WIFI_ON" = "Wi-Fi is on. Run `ioscpy --wifi` on the host, using the pairing code above.";
+"NOTE_CODE_ROTATED" = "New code set. Every host has to be paired again.";
+
+/* Alerts */
+"ALERT_TITLE" = "ioscpy";
+"ALERT_OK" = "OK";
+"ERROR_SET_WIFI" = "Couldn't change the Wi-Fi setting.";
+"ERROR_ROTATE_CODE" = "Couldn't create a new pairing code.";
+/* Shown when the daemon returns its own (English) diagnostic. The daemon's text
+ * follows on a new line, because it is the part that actually says why. */
+"ERROR_DETAIL" = "Details from the daemon:";
+
+/* Pane title */
+"PANE_TITLE" = "ioscpy";
+
+"ENTER_PAIRING_CODE" = "Enter pairing code";
+"ENTER_PAIRING_CODE_TITLE" = "Enter pairing code";
+"ENTER_PAIRING_CODE_MESSAGE" = "Type this iPhone's pairing code, or set one you'll remember. Any text, at least 4 characters.";
+"ENTER_PAIRING_CODE_PLACEHOLDER" = "e.g. my-iphone";
+"ALERT_SAVE" = "Save";
+"ALERT_CANCEL" = "Cancel";
+"ERROR_EMPTY_CODE" = "Enter a pairing code.";
+"ERROR_SET_CODE" = "Couldn't save the pairing code.";
+"NOTE_CODE_SET" = "Pairing code updated. Hosts paired before this need to enter the new one.";
