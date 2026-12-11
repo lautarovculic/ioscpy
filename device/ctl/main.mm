@@ -13,50 +13,10 @@
 #import "Protocol.h"
 #import "Detect.h"
 #import "Paths.h"
+#import "WifiConfig.h"
+#import "DaemonClient.h"
 
 extern char **environ;
-
-static int connectLoopback(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-// Handshake with the daemon and return the parsed HELLO_ACK, or nil.
-static NSDictionary *fetchHandshake(uint16_t port) {
-    int fd = connectLoopback(port);
-    if (fd < 0) {
-        return nil;
-    }
-    NSDictionary *hello = @{
-        @"role": @"ctl",
-        @"host_version": @"0.1.5",
-        @"protocol_version": @(IOSPY_PROTOCOL_VERSION),
-        @"nonce": @"00",
-    };
-    NSData *body = [NSJSONSerialization dataWithJSONObject:hello options:0 error:nil];
-    NSDictionary *result = nil;
-    if (IOSPYWriteFrame(fd, IOSPYMsgHello, IOSPY_CHANNEL_CONTROL, 0, body)) {
-        IOSPYFrameHeader hdr;
-        NSData *payload = nil;
-        if (IOSPYReadFrame(fd, &hdr, &payload) && hdr.type == IOSPYMsgHelloAck) {
-            result = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
-        }
-    }
-    close(fd);
-    return result;
-}
 
 static void printDeviceInfo(void) {
     printf("model       %s\n", IOSPYDeviceModel().UTF8String);
@@ -69,32 +29,65 @@ static void printDeviceInfo(void) {
 
 static int cmdStatus(void) {
     printDeviceInfo();
-    NSDictionary *ack = fetchHandshake(IOSPY_DEFAULT_PORT);
-    if (ack) {
-        printf("daemon      running (version %s, protocol %s)\n",
-               [ack[@"daemon_version"] description].UTF8String,
-               [ack[@"protocol_version"] description].UTF8String);
+    NSString *why = nil;
+    IOSPYDaemonStatus *status = IOSPYDaemonFetchStatus(&why);
+    if (status) {
+        printf("daemon      running (version %s, protocol %ld)\n",
+               status.daemonVersion.UTF8String, (long)status.protocolVersion);
     } else {
-        printf("daemon      not reachable on 127.0.0.1:%u\n", IOSPY_DEFAULT_PORT);
+        printf("daemon      %s\n", why.UTF8String ?: "not reachable");
     }
     BOOL hook = [[NSFileManager defaultManager]
         fileExistsAtPath:IOSPYPath(@"/Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib")];
     printf("tweak       %s\n", hook ? "installed" : "missing");
-    return ack ? 0 : 1;
+    BOOL saved = IOSPYWifiEnabled();
+    if (!saved) {
+        printf("wifi        disabled (USB only)\n");
+    } else if (status && !status.wifiListening) {
+        // Saved but not live: the daemon started before the switch was flipped, so
+        // say that instead of claiming it is listening.
+        printf("wifi        saved, but this daemon isn't listening (restart it)\n");
+        printf("pairing     %s\n", IOSPYWifiPairingCode().UTF8String);
+    } else {
+        printf("wifi        enabled (listening on [::]:%u)\n", IOSPY_DEFAULT_PORT);
+        printf("pairing     %s\n", IOSPYWifiPairingCode().UTF8String);
+    }
+    return status ? 0 : 1;
 }
 
 static int cmdCapabilities(void) {
-    NSDictionary *ack = fetchHandshake(IOSPY_DEFAULT_PORT);
-    if (!ack) {
-        fprintf(stderr, "daemon not reachable\n");
+    NSString *why = nil;
+    int fd = IOSPYDaemonConnect(&why);
+    if (fd < 0) {
+        fprintf(stderr, "%s\n", why.UTF8String ?: "daemon not reachable");
         return 1;
     }
-    NSData *pretty = [NSJSONSerialization dataWithJSONObject:ack[@"capabilities"]
-                                                     options:NSJSONWritingPrettyPrinted
-                                                       error:nil];
-    fwrite(pretty.bytes, 1, pretty.length, stdout);
-    printf("\n");
-    return 0;
+    if (!IOSPYWriteFrame(fd, IOSPYMsgCapabilitiesRequest, IOSPY_CHANNEL_CONTROL, 0, nil)) {
+        close(fd);
+        fprintf(stderr, "couldn't ask the daemon\n");
+        return 1;
+    }
+    int rc = 1;
+    for (int i = 0; i < 16; i++) {
+        IOSPYFrameHeader hdr;
+        NSData *payload = nil;
+        if (!IOSPYReadFrame(fd, &hdr, &payload)) {
+            break;
+        }
+        if (hdr.type != IOSPYMsgCapabilitiesResponse) {
+            continue;
+        }
+        id object = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+        NSData *pretty = [NSJSONSerialization dataWithJSONObject:object
+                                                         options:NSJSONWritingPrettyPrinted
+                                                           error:nil];
+        fwrite(pretty.bytes, 1, pretty.length, stdout);
+        printf("\n");
+        rc = 0;
+        break;
+    }
+    close(fd);
+    return rc;
 }
 
 // Run a shell command (system() isn't available on iOS). PATH points at the
@@ -123,13 +116,96 @@ static int runShell(NSString *command) {
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }
 
+// Restart the daemon through launchd. Note that the Wi-Fi toggle does not go
+// through here: it asks the running daemon to open or close its listener, because
+// spawning processes is not reliable on every jailbreak and a transport change
+// does not need a new process.
 static int cmdRestartDaemon(void) {
-    // Reload through launchd; fall back to a fresh bootstrap if it isn't loaded.
     NSString *plist = IOSPYPath(@"/Library/LaunchDaemons/com.ioscpy.daemon.plist");
     NSString *cmd = [NSString stringWithFormat:
         @"launchctl kickstart -k system/com.ioscpy.daemon 2>/dev/null || launchctl bootstrap system %@",
         plist];
     return runShell(cmd);
+}
+
+// Open or close the daemon's network listener over its own control socket.
+//
+// This is deliberately not implemented by restarting the daemon: spawning
+// processes (`posix_spawn`, `system`, a shell) does not work reliably on every
+// jailbreak, which is exactly how "wifi on" could silently do nothing. The daemon
+// can open and close its listener while it runs, so ask it to.
+static int cmdWifi(NSString *argument) {
+    // `set <code>` carries a value, so split it off before the verb switch.
+    NSString *setValue = nil;
+    if ([argument.lowercaseString hasPrefix:@"set "]) {
+        setValue = [argument substringFromIndex:4];
+        argument = @"set";
+    }
+    if (!argument) {
+        printf("wifi        %s\n", IOSPYWifiEnabled() ? "enabled" : "disabled");
+        if (IOSPYWifiEnabled()) {
+            printf("pairing     %s\n", IOSPYWifiPairingCode().UTF8String);
+        }
+        printf("usage: ioscpyctl wifi on|off|pair|rotate-pair|set <code>\n");
+        return 0;
+    }
+    NSString *verb = argument.lowercaseString;
+    if ([verb isEqualToString:@"on"] || [verb isEqualToString:@"enable"]) {
+        NSString *why = nil;
+        if (!IOSPYDaemonApplyWifiEnabled(YES, &why)) {
+            fprintf(stderr, "%s\n", why.UTF8String ?: "couldn't enable Wi-Fi");
+            return 1;
+        }
+        printf("wifi        enabled (listening on [::]:%u)\n", IOSPY_DEFAULT_PORT);
+        printf("pairing     %s\n", IOSPYWifiPairingCode().UTF8String);
+        return 0;
+    }
+    if ([verb isEqualToString:@"off"] || [verb isEqualToString:@"disable"]) {
+        NSString *why = nil;
+        if (!IOSPYDaemonApplyWifiEnabled(NO, &why)) {
+            fprintf(stderr, "%s\n", why.UTF8String ?: "couldn't disable Wi-Fi");
+            return 1;
+        }
+        printf("wifi        disabled (USB only)\n");
+        return 0;
+    }
+    if ([verb isEqualToString:@"pair"] || [verb isEqualToString:@"pairing"]) {
+        if (!IOSPYWifiEnabled()) {
+            fprintf(stderr, "wifi is off; run `ioscpyctl wifi on` first\n");
+            return 1;
+        }
+        printf("%s\n", IOSPYWifiPairingCode().UTF8String);
+        return 0;
+    }
+    if ([verb isEqualToString:@"rotate-pair"] || [verb isEqualToString:@"new-pair"]) {
+        NSString *code = IOSPYWifiRotatePairingCode();
+        if (!code) {
+            fprintf(stderr, "couldn't write the pairing code\n");
+            return 1;
+        }
+        printf("%s\n", code.UTF8String);
+        return 0;
+    }
+    if ([verb isEqualToString:@"set"]) {
+        // Chosen by hand instead of read off the device. Goes through the daemon
+        // because the config file is root-only and this may be run by `mobile`.
+        NSString *code = [setValue stringByTrimmingCharactersInSet:
+                              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!code.length) {
+            fprintf(stderr, "usage: ioscpyctl wifi set <code>\n");
+            return 2;
+        }
+        NSString *why = nil;
+        NSString *stored = IOSPYDaemonSetPairingCode(code, &why);
+        if (!stored) {
+            fprintf(stderr, "%s\n", why.UTF8String ?: "couldn't set the pairing code");
+            return 1;
+        }
+        printf("%s\n", stored.UTF8String);
+        return 0;
+    }
+    fprintf(stderr, "unknown wifi action: %s\n", argument.UTF8String);
+    return 2;
 }
 
 static int cmdReloadHooks(void) {
@@ -164,6 +240,7 @@ static void usage(void) {
     printf("  reload-hooks        respring to reload the tweak\n");
     printf("  repair-permissions  fix exec bits / ownership\n");
     printf("  export-diagnostics  bundle logs into /tmp\n");
+    printf("  wifi [on|off|pair|rotate-pair|set <code>]  Wi-Fi transport and pairing code\n");
 }
 
 int main(int argc, char *argv[]) {
@@ -173,6 +250,14 @@ int main(int argc, char *argv[]) {
             return 2;
         }
         NSString *cmd = [NSString stringWithUTF8String:argv[1]];
+        // Join the remaining words: most subcommands take one, but `wifi set <code>`
+        // needs the value too, and splitting here keeps the subcommand parsers
+        // simple.
+        NSMutableArray<NSString *> *rest = [NSMutableArray array];
+        for (int i = 2; i < argc; i++) {
+            [rest addObject:[NSString stringWithUTF8String:argv[i]]];
+        }
+        NSString *argument = rest.count ? [rest componentsJoinedByString:@" "] : nil;
         if ([cmd isEqualToString:@"status"]) {
             return cmdStatus();
         } else if ([cmd isEqualToString:@"capabilities"]) {
@@ -186,6 +271,8 @@ int main(int argc, char *argv[]) {
             return cmdReloadHooks();
         } else if ([cmd isEqualToString:@"repair-permissions"]) {
             return cmdRepairPermissions();
+        } else if ([cmd isEqualToString:@"wifi"]) {
+            return cmdWifi(argument);
         } else if ([cmd isEqualToString:@"export-diagnostics"]) {
             return cmdExportDiagnostics();
         }

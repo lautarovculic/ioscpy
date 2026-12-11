@@ -19,4 +19,10 @@ launchctl bootout system "$PLIST" 2>/dev/null || launchctl unload "$PLIST" 2>/de
 rm -f "$PLIST"
 rm -f /var/mobile/Library/Preferences/com.ioscpy.hook.loaded
 
+# Remove the Settings bundle and its PreferenceLoader entry. dpkg removes the files
+# it installed, but the entry is what makes Settings show the row, so it must go or
+# a reinstall over a half-removed package shows a dead row.
+rm -rf "$PREFIX/Library/PreferenceBundles/IOSCPYPrefs.bundle"
+rm -f "$PREFIX/Library/PreferenceLoader/Preferences/ioscpy.plist"
+
 exit 0
