@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub const MAGIC: u32 = 0x4943_5059; // "ICPY"
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const HEADER_SIZE: usize = 32;
 pub const DEFAULT_PORT: u16 = 27183;
 pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024;
@@ -67,6 +67,10 @@ pub enum MessageType {
     ScreenInfo = 41,
     SystemAction = 50,
     KeyboardMode = 51,
+    WifiMode = 52,
+    WifiInfoRequest = 53,
+    WifiInfo = 54,
+    WifiRotateCode = 55,
     Ping = 60,
     Pong = 61,
     Error = 70,
@@ -96,6 +100,10 @@ impl MessageType {
             41 => ScreenInfo,
             50 => SystemAction,
             51 => KeyboardMode,
+            52 => WifiMode,
+            53 => WifiInfoRequest,
+            54 => WifiInfo,
+            55 => WifiRotateCode,
             60 => Ping,
             61 => Pong,
             70 => Error,
@@ -232,6 +240,11 @@ pub struct Hello {
     pub host_version: String,
     pub protocol_version: u16,
     pub nonce: String,
+    /// Only set for a Wi-Fi session: the code the device showed under
+    /// `Settings > ioscpy`, which a non-loopback peer must present. Omitted from
+    /// the JSON over USB, so a cable session looks exactly as it did before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +279,9 @@ pub struct Capabilities {
     pub keyboard: bool,
     #[serde(default)]
     pub orientation: bool,
+    /// `"usb"` or `"wifi"`, as reported by the daemon for this session.
+    #[serde(default)]
+    pub transport: String,
 }
 
 /// Touch phase, the first byte of an INPUT_TOUCH payload.
@@ -428,12 +444,14 @@ pub fn random_hex(bytes: usize) -> String {
 pub fn handshake<S: Read + Write>(
     stream: &mut S,
     host_version: &str,
+    pairing_code: Option<&str>,
 ) -> Result<HelloAck, ProtocolError> {
     let hello = Hello {
         role: "host",
         host_version: host_version.to_string(),
         protocol_version: PROTOCOL_VERSION,
         nonce: random_hex(16),
+        pairing_code: pairing_code.map(|c| c.to_string()),
     };
     let body = serde_json::to_vec(&hello)?;
     write_frame(stream, MessageType::Hello, CHANNEL_CONTROL, 0, &body)?;

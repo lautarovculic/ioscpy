@@ -29,6 +29,9 @@ zune-jpeg = "0.4"
 png = "0.18"
 mp4 = "0.14.0"
 bytes = "1.12.1"
+# Terminal handling for the pairing prompt: no-echo input, and a read that can be
+# interrupted by Ctrl-C (std::io retries on EINTR, so it can't be used there).
+libc = "0.2"
 bytemuck = "1"
 fast_image_resize = "6"
 
@@ -62,7 +65,11 @@ arboard = { version = "3", default-features = false }
 # an extra major line in Cargo.lock.
 getrandom = "0.3"
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+# Unconditional, not `cfg(target_os = "macos")`: a build script is compiled for the
+# HOST, so the `cc` crate has to exist whenever a macOS *target* is possible, which
+# includes building on macOS for another platform. The alternative is a build script
+# that can't name `cc` on Linux even though that branch is never taken there.
+[build-dependencies]
 cc = "1"
 
 [profile.release]
@@ -72,3 +79,13 @@ strip = true
 
 [lints.clippy]
 all = "warn"
+
+[lints.rust]
+# `objc` 0.2's msg_send!/class! macros expand to `cfg(feature = "cargo-clippy")`.
+# No such feature exists here, so recent rustc reports an unexpected cfg value once
+# per macro use, which `-D warnings` turns into dozens of errors in the macOS-only
+# files. The condition comes from the dependency's macro expansion, not from code
+# in this crate. Cargo rejects the hyphenated value in check-cfg
+# ("invalid --check-cfg argument"), so the expected value is declared in
+# .cargo/config.toml, which passes it through to rustc untouched.
+unexpected_cfgs = { level = "warn" }
