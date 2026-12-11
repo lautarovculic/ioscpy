@@ -28,6 +28,14 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(p)
 }
 
+pub fn config_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA"))?;
+    let mut p = PathBuf::from(base);
+    p.push("ioscpy");
+    let _ = std::fs::create_dir_all(&p);
+    Some(p)
+}
+
 pub fn os_version() -> String {
     // `cmd /C ver` prints something like "Microsoft Windows [Version 10.0.22631.0]".
     Command::new("cmd")

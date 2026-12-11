@@ -2,8 +2,12 @@ fn main() {
     // Embed an Info.plist so macOS treats the binary as a real app. Without it,
     // a terminal-launched binary can't become key window and the render window
     // never gets keyboard events, Cmd shortcuts especially.
-    #[cfg(target_os = "macos")]
-    {
+    //
+    // Resolved from the *target*, not from cfg(target_os) on this build script:
+    // a build script is compiled for the host, so cfg(target_os = "macos") would
+    // still be true when cross-compiling to Linux, and it would try to compile the
+    // Objective-C shim with the host toolchain.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         println!("cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{dir}/Info.plist");
         println!("cargo:rerun-if-changed=Info.plist");
