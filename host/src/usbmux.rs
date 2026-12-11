@@ -15,7 +15,6 @@ use anyhow::{bail, Context, Result};
 pub struct UsbForward {
     child: Child,
     pub local_port: u16,
-    pub device_port: u16,
 }
 
 impl UsbForward {
@@ -55,7 +54,10 @@ impl UsbForward {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| {
-                format!("couldn't start the USB link. {}", crate::platform::missing_tools_hint())
+                format!(
+                    "couldn't start the USB link. {}",
+                    crate::platform::missing_tools_hint()
+                )
             })?;
 
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -73,11 +75,7 @@ impl UsbForward {
             sleep(Duration::from_millis(80));
         }
 
-        Ok(Self {
-            child,
-            local_port,
-            device_port,
-        })
+        Ok(Self { child, local_port })
     }
 
     /// Open a new connection to the device through the forward.

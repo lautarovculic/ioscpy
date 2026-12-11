@@ -627,6 +627,7 @@ dependencies = [
  "ctrlc",
  "fast_image_resize",
  "getrandom 0.3.4",
+ "libc",
  "minifb",
  "mp4",
  "objc",
