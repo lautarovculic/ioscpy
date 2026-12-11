@@ -17,9 +17,12 @@ expected to conform to it.
 The following properties hold for every connection and must be preserved by any
 change to the protocol.
 
-1. The daemon listens on `127.0.0.1:27183` only. There is no public listener. A
-   second loopback listener on `127.0.0.1:27184` carries the frame channel between
-   the tweak and the daemon.
+1. The daemon always listens on `127.0.0.1:27183` (USB), and additionally on
+   `[::]:27183` while Wi-Fi is enabled on the device. The second is opt-in, dual
+   stack (so a plain IPv4 connection to the phone also lands on it), and accepts a
+   peer only after it presents the device's pairing code. A second
+   loopback listener on `127.0.0.1:27184` carries the frame channel between the
+   tweak and the daemon.
 2. A single TCP connection links the host and the daemon. Two channels are
    multiplexed over it: channel `0` for control and channel `1` for video.
 3. Header fields are big-endian. Handshake and diagnostic payloads are JSON. All
@@ -30,9 +33,12 @@ change to the protocol.
    signalled per frame by the `VIDEO_FRAME` codec flag.
 5. The daemon issues a per connection session token during the handshake. The host
    must return it in an `AUTHENTICATE` frame before the daemon will honor any
-   message that actuates the device (input, clipboard, system actions). The primary
-   security boundary remains the loopback bind together with USB only forwarding.
-   The token is an additional check, not a replacement for that boundary. See the
-   session token section of `messages.md`.
-6. `PROTOCOL_VERSION` is `4`. Any change to the wire format increments it and
+   message that actuates the device (input, clipboard, system actions) or changes
+   the transport (52-55). Trust is
+   decided by which listener accepted the connection: a loopback connection came
+   through usbmuxd and is trusted, while a network connection must additionally
+   present the pairing code in its `HELLO`. The token is a further check, not a
+   replacement for either boundary. See the session token and transports sections
+   of `messages.md`.
+6. `PROTOCOL_VERSION` is `5`. Any change to the wire format increments it and
    updates this document set and both implementations in the same revision.

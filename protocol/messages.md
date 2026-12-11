@@ -28,6 +28,10 @@ never renumbered, and new messages are only appended.
 | SCREEN_INFO            | 41    | D→H   | control | JSON         |
 | SYSTEM_ACTION          | 50    | H→D   | control | binary(u16)  |
 | KEYBOARD_MODE          | 51    | H→D   | control | binary(u8)   |
+| WIFI_MODE              | 52    | H→D   | control | binary(u8)   |
+| WIFI_INFO_REQUEST      | 53    | H→D   | control | (empty)      |
+| WIFI_INFO              | 54    | D→H   | control | JSON         |
+| WIFI_ROTATE_CODE       | 55    | H→D   | control | (empty)      |
 | PING                   | 60    | both  | control | (empty)      |
 | PONG                   | 61    | both  | control | (empty)      |
 | ERROR                  | 70    | D→H   | control | JSON         |
@@ -171,10 +175,16 @@ To prevent loops, each side records the FNV-1a/64 hash of the last value it sync
 {
   "role": "host",
   "host_version": "0.1.5",
-  "protocol_version": 4,
-  "nonce": "<hex>"
+  "protocol_version": 5,
+  "nonce": "<hex>",
+  "pairing_code": "<hex, Wi-Fi only, optional>"
 }
 ```
+
+`pairing_code` is present only for a session that arrives over the network. The
+daemon requires it there and ignores it on the USB listener, so a cable session
+sends exactly what it sent before this field existed. See *Transports and
+trust* under the session token below.
 
 ### HELLO_ACK (daemon to host), JSON
 
@@ -184,8 +194,8 @@ in an `AUTHENTICATE` frame before any privileged message is honored (see below).
 
 ```json
 {
-  "daemon_version": "0.1.5",
-  "protocol_version": 4,
+  "daemon_version": "0.2.0",
+  "protocol_version": 5,
   "session_token": "<hex>",
   "capabilities": {
     "ios_version": "16.7.10",
@@ -198,7 +208,9 @@ in an `AUTHENTICATE` frame before any privileged message is honored (see below).
     "input_backends": ["iohid"],
     "clipboard": true,
     "keyboard": true,
-    "orientation": false
+    "orientation": false,
+    "transport": "usb",
+    "wifi_enabled": false
   }
 }
 ```
@@ -208,6 +220,10 @@ host must not assume a capability that is absent. The tweak dependent entries
 (`stream_backends`, `input_backends`, `clipboard`, `keyboard`) are populated only
 while the `ioscpyhook` tweak is attached. Before that they are empty or false, and
 the host warns. `stream_backends` lists the preferred codec first (`h264`).
+
+`transport` is `usb` or `wifi` for the connection that is being served, and
+`wifi_enabled` reports whether the daemon holds a network listener at all. Both are
+informational: nothing above the transport changes behavior based on them.
 
 ### AUTHENTICATE (host to daemon), UTF-8
 
@@ -252,7 +268,63 @@ wrong token closes the connection outright with `BAD_TOKEN`.
 The token is bound to the accepted socket, so a fresh connection receives a fresh
 token, and the daemon serves one control connection at a time. This is a layer of
 defense in depth: a peer that did not complete the handshake cannot drive input
-even if it reaches the port. The primary boundary remains the loopback bind plus
-USB only forwarding (the daemon listens on `127.0.0.1` and is reached over usbmux);
-the token does not replace it. Any new privileged handler joins the gated set
-above.
+even if it reaches the port. Any new privileged handler joins the gated set above.
+
+## Transports and trust
+
+The daemon holds up to two listeners, and which one accepted a connection is what
+decides its trust level. The peer address is never consulted: a network mux hands a
+Wi-Fi connection over from the device itself, so it can arrive looking like
+loopback.
+
+| listener      | enabled by          | reachable by                        | trust                               |
+|---------------|---------------------|-------------------------------------|-------------------------------------|
+| `127.0.0.1`   | always              | the device only, via usbmuxd        | trusted: `HELLO` is enough          |
+| `[::]`        | `ioscpyctl wifi on` | any host on the network, IPv4 or IPv6 | `HELLO` must carry the pairing code |
+
+Reaching the loopback listener requires a session that usbmuxd already forwarded
+over the cable, so the cable is its boundary and it keeps the pre-Wi-Fi behavior
+exactly: no code, and `pairing_code` ignored if present.
+
+The network listener reaches a much larger set of peers, so a `HELLO` there must
+carry `pairing_code` matching the code the daemon keeps under
+`<prefix>/var/lib/ioscpy/wifi.plist`. Before that check passes, the daemon sends no
+`HELLO_ACK`, no capability map, and nothing else; a mismatch (or a missing field)
+is answered with a fatal `PAIRING_REQUIRED` error and a closed connection. There is
+deliberately no delay or backoff on a rejection: the accept loop is single threaded,
+so stalling it would let a host on the LAN stall the USB path just by retrying bad
+codes. The code is 64 bits of `arc4random`, compared in constant time, and can be
+rotated from the device with `ioscpyctl wifi rotate-pair`.
+
+The listener binds `[::]` rather than a specific address because the device's
+address changes with the network. It is deliberately **dual stack** (`IPV6_V6ONLY`
+cleared): a network mux reaches it over IPv6, while a host using `--host` connects
+straight to the phone's LAN address over IPv4. Both land on the same pairing check,
+so neither address family is trusted more than the other.
+
+The USB listener is unaffected by any of this: it is bound before the Wi-Fi listener
+is attempted, and a device whose network listener fails to bind still comes up over
+the cable.
+
+Order of checks for one connection: `HELLO` parses, the pairing code matches (network
+only), `HELLO_ACK` is sent, then the session token gates the privileged set as
+described above.
+
+## Transport control (52-55)
+
+These exist so an on-device client (the Settings pane, `ioscpyctl`) can manage the
+transport without touching the daemon's config file, which is `0600` and owned by
+`root` while the Settings pane runs as `mobile`. All of them are in the privileged
+set: they need an `AUTHENTICATE` first, and the daemon answers
+`UNAUTHENTICATED` otherwise.
+
+- `WIFI_MODE` (52), `[enabled:u8]`: open or close the network listener on the running
+  daemon, and persist the choice. Answered with a `LOG` on success, `ERROR` on
+  failure. A transport change doesn't need a new process.
+- `WIFI_INFO_REQUEST` (53): ask for the current state.
+- `WIFI_INFO` (54), JSON: `{"wifi_enabled": bool, "wifi_listening": bool,
+  "pairing_code": "<hex>"}`. `wifi_enabled` is the persisted switch, `wifi_listening`
+  is whether the listener is open right now; they differ when the daemon started
+  before the switch was flipped, and clients should show that rather than guess.
+- `WIFI_ROTATE_CODE` (55): mint a new pairing code, invalidating every paired host.
+  Answered with a `WIFI_INFO` carrying the new code.
