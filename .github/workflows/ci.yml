@@ -1,0 +1,149 @@
+name: ci
+
+# Two independent jobs, because they need different machines and fail for
+# different reasons:
+#
+#   host    - the Rust CLI. Cheap, Linux, runs on every push.
+#   device  - the Theos packages. Needs macOS (Theos depends on the Xcode
+#             toolchain and lipo), and builds all three layouts.
+#
+# The device job is the one worth having: it is the only automated check that the
+# three schemes keep compiling after a change to shared code, and the
+# per-scheme iOS floor is easy to break without noticing locally.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Supersede an in-flight run for the same ref. A pushed fix should not queue
+  # behind the build it replaces.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # No global RUSTFLAGS: `-D warnings` there also applies to dependencies, and one
+  # of them (block) trips an unrelated future-incompat cfg lint, which fails a build
+  # that is actually fine. Warnings are made fatal per command instead, via
+  # -- -D warnings, so only this crate is held to that standard.
+
+jobs:
+  host:
+    name: host (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS is where the window code lives; Linux covers the headless paths and
+        # is the platform most contributors build on.
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+
+      - name: format
+        working-directory: host
+        run: cargo fmt --check
+
+      - name: clippy
+        working-directory: host
+        # -D warnings here, not in RUSTFLAGS: keeps dependencies out of it.
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: test
+        working-directory: host
+        run: cargo test
+
+      - name: build
+        working-directory: host
+        run: cargo build --release
+
+  device:
+    name: device (${{ matrix.scheme }})
+    # Theos needs the macOS toolchain (Xcode clang, lipo, codesign) and can't run
+    # anywhere else. It also needs the iOS SDK, which macOS runners ship.
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # All three, including rootful: it is the layout that reaches iOS 14, so a
+        # change to a shared header has to keep compiling for it too.
+        scheme: [rootful, rootless, roothide]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install theos
+        run: |
+          # The roothide fork, not upstream: it is a superset that keeps the
+          # rootful and rootless schemes working, and the roothide scheme only
+          # exists in it.
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: install toolchain bits
+        run: |
+          # ldid: codesigns the binaries. xz: deb compression. dpkg: the
+          # assertions below read the package with dpkg-deb, which macOS does
+          # not ship.
+          brew install ldid xz dpkg
+
+      - name: build deb
+        working-directory: device
+        run: |
+          # `rootful` is not a Theos scheme; it is the absence of one.
+          if [ "${{ matrix.scheme }}" = "rootful" ]; then
+            make package FINALPACKAGE=1
+          else
+            make package THEOS_PACKAGE_SCHEME=${{ matrix.scheme }} FINALPACKAGE=1
+          fi
+
+      - name: check the package actually matches the scheme
+        working-directory: device
+        run: |
+          # A scheme mismatch is silent: the deb builds, then installs nowhere.
+          # These assertions are the whole point of building all three in CI.
+          deb=$(ls -t packages/*.deb | head -1)
+          echo "package: $deb"
+          arch=$(dpkg-deb -f "$deb" Architecture)
+          echo "architecture: $arch"
+          case "${{ matrix.scheme }}" in
+            rootful)  want=iphoneos-arm ;;
+            rootless) want=iphoneos-arm64 ;;
+            roothide) want=iphoneos-arm64e ;;
+          esac
+          [ "$arch" = "$want" ] || { echo "::error::expected $want, got $arch"; exit 1; }
+
+      - name: check the deployment floor
+        working-directory: device
+        run: |
+          # Rootful must stay at iOS 13 (it exists to reach checkra1n/palera1n
+          # devices, and 13.7 is now supported); rootless and roothide can't go
+          # below 15, the first release they exist for.
+          deb=$(ls -t packages/*.deb | head -1)
+          tmp=$(mktemp -d)
+          dpkg-deb -x "$deb" "$tmp"
+          bin=$(ls "$tmp"/usr/bin/ioscpyd "$tmp"/var/jb/usr/bin/ioscpyd 2>/dev/null | head -1)
+          [ -n "$bin" ] || { echo "::error::ioscpyd not found in the package"; exit 1; }
+          minos=$(vtool -show-build "$bin" | grep -m1 minos | awk '{print $2}')
+          echo "minos: $minos"
+          case "${{ matrix.scheme }}" in
+            rootful)  want=13.0 ;;
+            *)        want=15.0 ;;
+          esac
+          [ "$minos" = "$want" ] || { echo "::error::expected minos $want, got $minos"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ioscpy-device-${{ matrix.scheme }}
+          path: device/packages/*.deb
+          if-no-files-found: error
