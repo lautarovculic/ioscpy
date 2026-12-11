@@ -3,11 +3,12 @@
 ## ToDo
 - [ ] https://github.com/lautarovculic/ioscpy/issues/7
 - [ ] Research: Providing support for Windows with a GUI as well, installer (Reserved, Author will implement this fully)
-- [ ] Add Authentication & Authorization, also a notifiation in device that `ioscpy` is running (Reserved, Author will implement this fully)
-- [ ] Make `ioscpy` wireless (BLE, Wi-Fi) (Reserved, Author will implement this fully)
+- [ ] Add a notification on the device that `ioscpy` is running (Reserved, Author will implement this fully)
+- [x] Make `ioscpy` wireless over Wi-Fi (USB still the default)
 - [ ] Custom Buttons Actions (Macros) (In phases, concept coming soon)
 
-A macOS, Linux, and Windows CLI that mirrors and controls a jailbroken iPhone over USB.
+A macOS, Linux, and Windows CLI that mirrors and controls a jailbroken iPhone over
+USB, or over Wi-Fi with no cable attached.
 
 With one device attached, that is all you need. It connects on its own.
 
@@ -41,13 +42,101 @@ picks the one that matches the jailbreak.
 
 ```bash
 ioscpy --device <UDID>   # pick a device when several are attached
-ioscpy --list            # list attached devices
+ioscpy --list            # list devices on USB and on the network
+ioscpy --wifi            # connect over Wi-Fi instead of the cable
+ioscpy --host <ADDR>     # Wi-Fi, to a specific address (implies --wifi)
+ioscpy --code <CODE>     # Wi-Fi pairing code, needed once per device
 ioscpy --no-keyboard     # hide the on-screen keyboard, type from the Mac
 ioscpy --mjpeg           # force MJPEG video instead of the default H.264
 ioscpy --record out.mp4  # record the mirrored screen while mirroring (video only)
 ioscpy --debug           # full diagnostics
 ioscpy --version
 ```
+
+## Wi-Fi
+
+The cable is still the default. Wi-Fi is opt-in on both sides, because enabling it
+on the phone means the daemon listens on the network, and that is not something to
+turn on for someone who never asked.
+
+On the phone, in **Settings → ioscpy** (installed with the package):
+
+- **Enable Wi-Fi** turns the daemon's network listener on or off.
+- **Pairing code** is what a host has to present; **New pairing code** rotates it,
+  which unpairs every host.
+
+The same switch is available over SSH if you prefer a shell:
+
+```bash
+ioscpyctl wifi on       # listen for Wi-Fi hosts, prints the pairing code
+ioscpyctl wifi pair     # print the code again
+ioscpyctl wifi off      # back to USB only
+ioscpyctl wifi rotate-pair
+```
+
+The Settings pane talks to the daemon over loopback with the same handshake a host
+uses, so it needs no privileges and keeps no second copy of the state: what it
+shows is what the daemon is doing. Its Connection section reports the daemon
+version, the jailbreak layout, and whether the tweak is loaded, which is usually
+the fastest way to see why a session isn't working.
+
+The pane is localized (English, Simplified Chinese) and follows the system language.
+The command line stays English on purpose: its output is what people paste into bug
+reports and grep in logs.
+
+On the Mac, with no cable attached:
+
+```bash
+ioscpy --list                       # the phone now shows up as [Wi-Fi]
+ioscpy --wifi                       # find it and connect
+ioscpy --wifi --code 6aa852ca29fec599   # first time: present the code
+ioscpy --host 192.168.1.42          # skip discovery, go straight to an address
+```
+
+The pairing code is asked for once and then remembered per UDID
+(`~/Library/Application Support/ioscpy/pairings.json`, mode 0600; on Linux
+`$XDG_CONFIG_HOME/ioscpy`, on Windows `%APPDATA%\ioscpy`). Rotating it on the phone
+(`ioscpyctl wifi rotate-pair`) invalidates the saved one, and ioscpy notices and
+drops it so the next launch asks again.
+
+How it works, and why the code exists:
+
+- The daemon keeps its USB listener on `127.0.0.1` and adds a second one on `[::]`
+  only while Wi-Fi is enabled. The network mux reaches device services over IPv6,
+  so that second socket is what makes the phone reachable without a cable.
+- Anything arriving on the USB listener is trusted: reaching it requires a cable.
+  Anything arriving on the network listener must present the code in its `HELLO`,
+  before the daemon sends a capability map, accepts input, or streams a frame. The
+  session token that already guarded input is still there, on top of this.
+- Video and input over Wi-Fi are the same wire protocol as over USB: a Wi-Fi
+  session runs H.264 at the same frame size and rate, and touch, keys, clipboard,
+  and system actions all work.
+
+What you need for Wi-Fi:
+
+- The phone unlocked, on the same network as the host, with Wi-Fi on for ioscpy.
+- On the host, either a network mux or `--host`:
+
+  - **`--host ADDR` needs nothing at all.** The daemon's network listener is dual
+    stack, so a plain TCP connection to the phone's LAN address works: no usbmuxd,
+    no netmuxd, no `iproxy`. This is the simplest path on a machine without iOS
+    tooling, and the only one on Windows without extra setup.
+  - **Discovery (`--wifi` with no `--host`)** goes through a network mux. On macOS
+    that is usbmuxd, already there from libimobiledevice. On Linux and Windows
+    usbmuxd only knows about USB, so install
+    [netmuxd](https://github.com/jkcoxson/netmuxd), pair the phone with it once over
+    Wi-Fi, and keep it running.
+
+```bash
+ioscpy --host 192.168.1.42                # direct, no mux
+ioscpy --host 192.168.1.42 --code 6aa8... # direct, first time
+ioscpy --wifi                             # through the mux, by UDID
+```
+
+If the connection fails, run with `--debug`: it prints which transport was chosen
+and the local port that was forwarded, and the daemon logs `client connected
+(wifi)` or the reason it refused on the phone
+(`/var/jb/var/log/ioscpy/ioscpyd.log`).
 
 ## Recording
 
@@ -237,6 +326,12 @@ Devices:
 | roothide | iPhone14 | 16.3 | ------- |
 | rootless | iPhone13 | 15.5 | ElleKit |
 
+The deployment floor is **iOS 14.0**. iOS 14 is included because rootful
+jailbreaks on A11 and older devices (checkra1n, palera1n) run there, and nothing in
+the tree calls an API newer than iOS 14 without a runtime fallback. The two features
+that do need a newer OS simply stay off below it: the blocking cross-app paste prompt
+(iOS 16+) and hardware-keyboard software-keyboard suppression (iOS 16+).
+
 ioscpy is developed and tested on the devices above. I don't have a rootful device
 or every iOS version on hand, so coverage by layout is incomplete:
 
@@ -244,10 +339,10 @@ or every iOS version on hand, so coverage by layout is incomplete:
 |----------|-------------------------------------------------|
 | rootless | builds; runs on the roothide unit via `/var/jb` |
 | roothide | working (rootless `.deb` via `/var/jb`)         |
-| rootful  | builds and layout validated; runtime not tested |
+| rootful  | builds, targets iOS 14.0, layout validated; runtime not tested |
 
 If you run ioscpy on a different iPhone, iOS version, or jailbreak, please help fill
-this in. Rootful and other iOS versions especially need testing.
+this in. Rootful on iOS 14 especially needs testing.
 
 - If it works, add a row with your device, iOS version, layout, and injection
   framework, and open a pull request.
@@ -282,10 +377,12 @@ and `dpkg-deb`.
 
 ## Scope
 
-ioscpy is for controlling your own jailbroken iPhone from your Mac and Linux (Debian, Ubuntu and Arch Linux) device, over the USB cable, on the same desk.
+ioscpy is for controlling your own jailbroken iPhone from your Mac, Linux (Debian,
+Ubuntu, Arch) or Windows machine: over the USB cable, or over Wi-Fi once you turn
+that on at both ends.
 
 For Linux hosts, same external requirement as macOS: libimobiledevice tools (`iproxy`,
-  `idevice_id`, `ideviceinfo`) and `usbmuxd`.
+  `idevice_id`, `ideviceinfo`) and `usbmuxd`. Add `netmuxd` for Wi-Fi.
 
 It now runs on Windows too, reusing the standard iOS USB tools without replacing
 any driver. It is still **ONLY** jailbroken iPhones.
