@@ -604,6 +604,19 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
     let x_off = (content_w - dw) / 2;
     let y_off = (out_h - dh) / 2;
 
+    // 1:1 is the common case (the window opens at the frame's own size), and a
+    // convolution filter over a scale of exactly 1 is pure waste: it multiplies
+    // and accumulates a kernel that reduces to picking one pixel. A row copy is
+    // the same picture.
+    if src.width == dw && src.height == dh {
+        for y in 0..dh {
+            let src_row = &src.buf[y * src.width..(y + 1) * src.width];
+            let dst_start = (y + y_off) * stride + x_off;
+            dst[dst_start..dst_start + dw].copy_from_slice(src_row);
+        }
+        return;
+    }
+
     let inv_x = src.width as f32 / dw as f32;
     let inv_y = src.height as f32 / dh as f32;
     let last_x = src.width - 1;
@@ -633,6 +646,46 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
     }
 }
 
+/// Zero everything outside the rectangle the content scaler fills: the bars above
+/// and below the fitted frame, and the margins either side.
+///
+/// The window buffer is reused across frames, and only the scaler's rectangle is
+/// rewritten each time, so without this a frame with a different aspect ratio
+/// would leave the previous one showing in those regions. It walks the border
+/// bands rather than the whole buffer, which is what makes dropping the
+/// clear()+resize() worth doing.
+fn clear_letterbox(buf: &mut [u32], stride: usize, content_w: usize, src_w: usize, src_h: usize) {
+    if stride == 0 || buf.is_empty() {
+        return;
+    }
+    let total_h = buf.len() / stride;
+    let scale = (content_w as f32 / src_w.max(1) as f32).min(total_h as f32 / src_h.max(1) as f32);
+    let dw = ((src_w as f32 * scale) as usize).clamp(1, content_w);
+    let dh = ((src_h as f32 * scale) as usize).clamp(1, total_h);
+    let x_off = (content_w - dw) / 2;
+    let y_off = (total_h - dh) / 2;
+
+    // Full-width bands above and below the picture.
+    for row in (0..y_off).chain(y_off + dh..total_h) {
+        let start = row * stride;
+        buf[start..start + stride].fill(0);
+    }
+    // Margins beside it. The sidebar occupies everything from content_w on, so
+    // stop at content_w.
+    if x_off > 0 || x_off + dw < content_w {
+        for row in y_off..y_off + dh {
+            let start = row * stride;
+            if x_off > 0 {
+                buf[start..start + x_off].fill(0);
+            }
+            let right = start + x_off + dw;
+            if right < start + content_w {
+                buf[right..start + content_w].fill(0);
+            }
+        }
+    }
+}
+
 /// Options for `scale_frame_fast`. Bilinear is closer to the scalar fallback
 /// and cheaper than the crate's default Lanczos3 (1.9-2.4x faster in our
 /// measurements; the ratio depends on the CPU). It isn't bit-exact with
@@ -640,8 +693,12 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
 /// `bilerp` always samples 2 taps. Alpha is ignored because frames carry
 /// 0x00RRGGBB, and premultiplying by a zero alpha would black out the picture.
 fn fast_resize_options() -> ResizeOptions {
+    // Interpolation, not Convolution: bilinear only ever needs a fixed 2x2 kernel,
+    // and `Interpolation` is the variant that says so. `Convolution` computes a
+    // per-output-pixel kernel from the scale factor, which buys nothing here and
+    // showed up in a profile as the largest single CPU consumer in the process.
     ResizeOptions::new()
-        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear))
         .use_alpha(false)
 }
 
@@ -666,6 +723,18 @@ fn scale_frame_fast(
     let dh = ((src.height as f32 * scale) as usize).clamp(1, out_h);
     let x_off = (content_w - dw) / 2;
     let y_off = (out_h - dh) / 2;
+
+    // 1:1 needs no filter. This is the normal case: the window opens at the
+    // frame's own size, and a convolution over scale == 1 still runs a kernel per
+    // pixel. Copy the rows instead.
+    if src.width == dw && src.height == dh {
+        for y in 0..dh {
+            let src_row = &src.buf[y * src.width..(y + 1) * src.width];
+            let dst_start = (y + y_off) * stride + x_off;
+            dst[dst_start..dst_start + dw].copy_from_slice(src_row);
+        }
+        return true;
+    }
 
     let src_bytes: &[u8] = bytemuck::cast_slice(&src.buf);
     let Ok(src_img) = ImageRef::new(
@@ -759,6 +828,9 @@ pub fn run_window(
     let mut last_size = window.get_size();
     let mut last_sidebar = None;
     let mut resizer = Resizer::new();
+    // What the content scaler wrote last frame, so the letterbox can be cleared
+    // selectively instead of zeroing the whole buffer.
+    let mut letterbox: Option<(usize, usize, usize)> = None;
     let resizer_opts = fast_resize_options();
     let mut scale_scratch: Vec<u32> = Vec::new();
     while window.is_open() && !stop.load(Ordering::Relaxed) {
@@ -825,8 +897,21 @@ pub fn run_window(
             let sb_px = ((sidebar::WIDTH as f32 * bs * down).round() as usize).max(1);
             let stride = content_px + sb_px;
 
-            combined.clear();
-            combined.resize(stride * total_h, 0);
+            // Resize only when the geometry changed. clear() followed by resize()
+            // zeroed the entire buffer every frame (several MB at retina size) and
+            // then the scaler wrote over it, which the profile showed as a large
+            // bzero.
+            let needed = stride * total_h;
+            if combined.len() != needed {
+                combined.resize(needed, 0);
+                letterbox = None; // a fresh buffer has nothing showing through
+            }
+            if let Some((px, dw, dh)) = letterbox {
+                // Bars and margins the scaler won't touch this time. Reused buffer,
+                // so a frame with a different aspect (rotation, another device)
+                // would otherwise leave the previous picture visible there.
+                clear_letterbox(&mut combined, stride, px, dw, dh);
+            }
             if !scale_frame_fast(
                 &current,
                 content_px,
@@ -839,6 +924,7 @@ pub fn run_window(
             ) {
                 scale_frame(&current, content_px, total_h, stride, &mut combined);
             }
+            letterbox = Some((content_px, current.width, current.height));
             sidebar::draw_into(
                 &mut combined,
                 stride,
