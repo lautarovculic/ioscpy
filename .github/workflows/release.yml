@@ -1,0 +1,186 @@
+name: release
+
+# Tag a version to ship binaries: `git tag v0.2.0 && git push --tags`.
+#
+# Everything is built once per target, in parallel, because a single job building
+# four targets sequentially spends the runner's slowest minutes on nothing. Each
+# target is independent, so a Windows failure can't hold the Linux artifacts
+# hostage.
+#
+# Linux and Windows are cross-compiled from one Linux runner using zig as the C
+# toolchain (cargo-zigbuild). zig carries its own libc, so a single machine can
+# produce glibc, musl and Windows binaries without four containers and without
+# the runner's glibc leaking into the result.
+#
+# macOS is the exception and builds natively: its decoder is a VideoToolbox
+# Objective-C shim compiled against the system SDK, which is neither cross-
+# compilable from Linux nor worth faking with an SDK tarball.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create or update (e.g. v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host:
+    name: host (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl is the default download for Linux: statically linked, so it runs
+          # on any distro regardless of glibc vintage.
+          - target: x86_64-unknown-linux-musl
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            archive: tar.gz
+          # glibc builds for people who want to link against their system libc
+          # (smaller, and needed for anything doing dlopen).
+          - target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            glibc: ".2.17"
+          - target: x86_64-pc-windows-gnu
+            archive: zip
+          - target: aarch64-pc-windows-gnu
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+          key: ${{ matrix.target }}
+
+      # Installed with the action rather than `cargo install` so it is not rebuilt
+      # from source on every run, which is several minutes per target.
+      - uses: mlugg/setup-zig@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: build
+        working-directory: host
+        # glibc targets get an explicit floor so the binary runs on distros older
+        # than the runner's. zig pins the required symbols to it.
+        run: |
+          cargo zigbuild --release --locked \
+            --target ${{ matrix.target }}${{ matrix.glibc }}
+
+      - name: package
+        id: pack
+        run: |
+          set -euo pipefail
+          # cargo-zigbuild writes to the bare target dir when no glibc suffix was
+          # given, and to the suffixed one when it was.
+          dir="${{ matrix.glibc && format('{0}{1}', matrix.target, matrix.glibc) || matrix.target }}"
+          bin="host/target/$dir/release/ioscpy"
+          [ -f "$bin" ] || bin="$bin.exe"
+          [ -f "$bin" ] || { echo "no binary at $bin"; exit 1; }
+
+          name="ioscpy-${{ github.ref_name }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "$bin" "dist/$name/"
+          cp README.md LICENSE "dist/$name/" 2>/dev/null || true
+
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            zip -qr "$name.zip" "$name"
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+          ls -l "$name".* 
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  host-macos:
+    name: host (macos universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+          key: macos-universal
+
+      - name: build
+        working-directory: host
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: package
+        id: pack
+        run: |
+          set -euo pipefail
+          # One universal binary rather than two downloads: Intel Macs still exist
+          # and asking users to pick the right one guarantees a wrong pick.
+          name="ioscpy-${{ github.ref_name }}-macos-universal"
+          mkdir -p "dist/$name"
+          lipo -create \
+            host/target/aarch64-apple-darwin/release/ioscpy \
+            host/target/x86_64-apple-darwin/release/ioscpy \
+            -output "dist/$name/ioscpy"
+          chmod +x "dist/$name/ioscpy"
+          cp README.md LICENSE "dist/$name/" 2>/dev/null || true
+          lipo -archs "dist/$name/ioscpy"
+          ( cd dist && tar -czf "$name.tar.gz" "$name" )
+          echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: [host, host-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: checksums
+        run: |
+          cd artifacts
+          # Generated on the published files so a download can be verified against
+          # the same bytes the release carries.
+          for f in *; do sha256sum "$f"; done > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
