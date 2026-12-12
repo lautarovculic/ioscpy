@@ -52,8 +52,6 @@ jobs:
             glibc: ".2.17"
           - target: x86_64-pc-windows-gnu
             archive: zip
-          - target: aarch64-pc-windows-gnu
-            archive: zip
     steps:
       - uses: actions/checkout@v4
 
@@ -86,12 +84,13 @@ jobs:
         id: pack
         run: |
           set -euo pipefail
-          # cargo-zigbuild writes to the bare target dir when no glibc suffix was
-          # given, and to the suffixed one when it was.
-          dir="${{ matrix.glibc && format('{0}{1}', matrix.target, matrix.glibc) || matrix.target }}"
-          bin="host/target/$dir/release/ioscpy"
-          [ -f "$bin" ] || bin="$bin.exe"
-          [ -f "$bin" ] || { echo "no binary at $bin"; exit 1; }
+          # Find the binary rather than reconstruct the path: zigbuild appends
+          # the glibc version to the target directory, and the executable name
+          # differs per platform.
+          bin=$(find host/target -type f \( -name ioscpy -o -name ioscpy.exe \) \
+                  -path "*${{ matrix.target }}*" -print -quit)
+          [ -n "$bin" ] || { echo "no binary for ${{ matrix.target }}"; find host/target -maxdepth 3 -type d; exit 1; }
+          echo "using $bin"
 
           name="ioscpy-${{ github.ref_name }}-${{ matrix.target }}"
           mkdir -p "dist/$name"
