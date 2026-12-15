@@ -33,10 +33,12 @@ BOOL IOSPYH264Available(void);
 //                caller should fall back to MJPEG.
 //   empty data   the frame was dropped by the encoder this tick (skip it).
 //   data         the encoded frame; *outKeyframe says whether it's a keyframe.
+/// bitrateKbps: the target rate. The session is rebuilt if it changes.
 - (NSData *)encodeSurface:(IOSurfaceRef)surface
                     width:(int)width
                    height:(int)height
                       fps:(int)fps
+              bitrateKbps:(int)kbps
             forceKeyframe:(BOOL)forceKeyframe
                  keyframe:(BOOL *)outKeyframe;
 

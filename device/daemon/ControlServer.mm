@@ -219,12 +219,26 @@ static const int kSessionTimeout = 30;
     // timeout is raised to the normal value for the session.
     struct timeval tv = {(time_t)(wifi ? kNetworkHandshakeTimeout : kSessionTimeout), 0};
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    // Keep the send buffer small (a frame or two) so a slow host shows up as
-    // backpressure quickly and the pump drops stale frames instead of letting
-    // a backlog build up on the wire. Wi-Fi has far more bandwidth-delay
-    // product than USB, so it gets a bigger buffer to keep the link busy.
-    int sndbuf = wifi ? 1024 * 1024 : 256 * 1024;
+    // The send buffer is sized in frames, not in "keep the link busy".
+    //
+    // Measured on the Wi-Fi path: a 1 MB buffer turned the control channel's ping
+    // round trip from 10 ms into 1.7 s. The buffer fills with video before the
+    // radio has sent any of it, and every later byte - including a touch event's
+    // reply - waits behind that backlog. That queue is the latency: it is not the
+    // link being slow, it is the socket holding a second of stale frames. Smaller
+    // is strictly better here; when the buffer is full the writer blocks, which is
+    // the backpressure that makes the encoder skip frames instead of ageing them.
+    int sndbuf = wifi ? 64 * 1024 : 256 * 1024;
     setsockopt(client, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+#ifdef TCP_NOTSENT_LOWAT
+    if (wifi) {
+        // Cap the bytes the kernel may hold that it has not put on the wire yet.
+        // Without this, the send buffer is a queue of pictures the user is
+        // waiting to see; with it, TCP applies backpressure to the writer instead.
+        int lowat = 16 * 1024;
+        setsockopt(client, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+    }
+#endif
 
     // Trust is decided by which listener accepted, never by the peer address: a
     // network mux hands the connection over from the device itself, so a Wi-Fi
@@ -380,13 +394,20 @@ static const int kSessionTimeout = 30;
                     break;
                 }
                 if (!streaming) {
-                    // 1-byte payload picks the codec (0/empty = MJPEG, 1 = H.264).
-                    uint8_t codec = (payload.length >= 1) ? ((const uint8_t *)payload.bytes)[0] : 0;
+                    // Payload: codec (0/empty = MJPEG, 1 = H.264), then optional
+                    // 2-byte big-endian bitrate in kbit/s, 0 meaning default.
+                    const uint8_t *bytes = (const uint8_t *)payload.bytes;
+                    uint8_t codec = (payload.length >= 1) ? bytes[0] : 0;
+                    uint16_t kbps = 0;
+                    if (payload.length >= 3) {
+                        kbps = (uint16_t)((bytes[1] << 8) | bytes[2]);
+                    }
                     BOOL h264 = (codec == IOSPY_VIDEO_CODEC_H264);
                     streaming = YES;
                     [[IOSPYFrameIngest shared] setVideoReliable:h264];
-                    [[IOSPYFrameIngest shared] tellTweakStartCodec:codec];
-                    NSLog(@"[ioscpyd] stream started (codec=%s)", h264 ? "h264" : "mjpeg");
+                    [[IOSPYFrameIngest shared] tellTweakStartCodec:codec bitrateKbps:kbps];
+                    NSLog(@"[ioscpyd] stream started (codec=%s, %u kbit/s)",
+                          h264 ? "h264" : "mjpeg", (unsigned)kbps);
                     if (!h264) {
                         // MJPEG: latest-only pump that drops stale frames under
                         // backpressure so motion stays smooth. H.264 goes out in

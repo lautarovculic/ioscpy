@@ -166,7 +166,54 @@ impl DirectLink {
             )
         })?;
         stream.set_nodelay(true).ok();
+        shrink_receive_buffer(&stream);
         Ok(stream)
+    }
+}
+
+/// Keep the receive buffer small on a streaming socket.
+///
+/// A mirror has no use for old frames. A 128 KB receive buffer holds a second of
+/// compressed video at the bitrates used here, so a consumer that falls behind
+/// makes the picture lag instead of dropping anything. Letting the kernel's window
+/// stay small forces the sender to wait, which is what keeps latency flat.
+fn shrink_receive_buffer(stream: &TcpStream) {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+        }
+        // SOL_SOCKET and SO_RCVBUF differ between macOS and Linux.
+        #[cfg(target_os = "linux")]
+        const SOL_SOCKET: i32 = 1;
+        #[cfg(target_os = "linux")]
+        const SO_RCVBUF: i32 = 8;
+        #[cfg(not(target_os = "linux"))]
+        const SOL_SOCKET: i32 = 0xffff;
+        #[cfg(not(target_os = "linux"))]
+        const SO_RCVBUF: i32 = 0x1002;
+        // 32 KB: a few frames, not a second of video.
+        let size: i32 = 32 * 1024;
+        unsafe {
+            setsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&size as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    {
+        let _ = stream;
     }
 }
 

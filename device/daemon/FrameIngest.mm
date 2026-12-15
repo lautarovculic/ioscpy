@@ -164,7 +164,10 @@
                     }
                     if (hostFd >= 0 && hostLock) {
                         [hostLock lock];
-                        IOSPYWriteFrame(hostFd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO, 0, payload);
+                        // Pass the tweak's send timestamp through: the host uses it
+                        // to measure the real end-to-end delay.
+                        IOSPYWriteFrame(hostFd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO,
+                                        header.seq, payload);
                         [hostLock unlock];
                     }
                 } else {
@@ -200,11 +203,14 @@
     return connected;
 }
 
-- (void)tellTweakStartCodec:(uint8_t)codec {
+- (void)tellTweakStartCodec:(uint8_t)codec bitrateKbps:(uint16_t)kbps {
+    // Payload: codec byte, then the bitrate as 2 big-endian bytes (0 = the
+    // tweak's default). One message so the two always arrive together.
+    uint8_t p[3] = {codec, (uint8_t)(kbps >> 8), (uint8_t)(kbps & 0xff)};
     [_writeLock lock];
     if (_tweakFd >= 0) {
-        NSData *p = [NSData dataWithBytes:&codec length:1];
-        IOSPYWriteFrame(_tweakFd, IOSPYMsgStartStream, IOSPY_CHANNEL_CONTROL, 0, p);
+        IOSPYWriteFrame(_tweakFd, IOSPYMsgStartStream, IOSPY_CHANNEL_CONTROL, 0,
+                        [NSData dataWithBytes:p length:3]);
     }
     [_writeLock unlock];
 }

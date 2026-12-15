@@ -54,6 +54,11 @@ pub struct Cli {
     #[arg(long)]
     pub mjpeg: bool,
 
+    /// Target video bitrate in kbit/s (default 2500). Lower it to cut latency
+    /// over a slow link; raise it for a sharper picture on a fast one.
+    #[arg(long, value_name = "KBPS")]
+    pub bitrate: Option<u16>,
+
     /// Record the mirrored screen to this MP4 file. The H.264 stream is muxed as
     /// it arrives, so there is no re-encode and no visible cost while mirroring.
     /// Video only (the device sends no audio); a reconnect continues in

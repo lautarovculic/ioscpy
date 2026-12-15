@@ -195,7 +195,16 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
 
     // Handshake-only diagnostic path, no window.
     if cli.handshake_only {
-        return run_connection_loop(cli, port, &stop, None, None, None, None);
+        return run_connection_loop(
+            cli,
+            port,
+            &stop,
+            None,
+            #[cfg(target_os = "macos")]
+            None,
+            None,
+            None,
+        );
     }
 
     // Grab one frame for testing the stream path.
@@ -225,7 +234,16 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
         }
         println!("soak: running the streaming session for {secs}s, watching for reconnects…");
         let slot = window::new_frame_slot();
-        return run_connection_loop(cli, port, &stop, Some(slot), None, None, None);
+        return run_connection_loop(
+            cli,
+            port,
+            &stop,
+            Some(slot),
+            #[cfg(target_os = "macos")]
+            None,
+            None,
+            None,
+        );
     }
 
     // Set the Dock icon on the main thread before the window opens, otherwise the
@@ -429,6 +447,7 @@ fn run_connection_loop(
             input_rx.as_ref(),
             clip_in.as_ref(),
             codec,
+            cli.bitrate.unwrap_or(0),
             suppress_keyboard,
             record_path,
         )? {

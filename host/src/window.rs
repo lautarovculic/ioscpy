@@ -1585,7 +1585,6 @@ fn handle_fresh_press(
 /// Input for the surface path, where the picture's dimensions are known but its
 /// pixels are not (they are on the GPU). Touch mapping only ever needed the shape,
 /// so this is the same logic with the frame replaced by a width and height.
-#[cfg(target_os = "macos")]
 fn handle_fresh_press_dims(
     pos: (f32, f32),
     dims: (usize, usize),

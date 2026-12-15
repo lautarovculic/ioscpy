@@ -15,7 +15,8 @@
 - (BOOL)tweakConnected;
 
 // Tell the tweak to begin capturing with a codec (0 = MJPEG, 1 = H.264) / stop.
-- (void)tellTweakStartCodec:(uint8_t)codec;
+/// codec: 0 = MJPEG, 1 = H.264. bitrateKbps: 0 for the tweak's default.
+- (void)tellTweakStartCodec:(uint8_t)codec bitrateKbps:(uint16_t)kbps;
 - (void)tellTweakStop;
 
 // Choose how incoming video frames reach the host. MJPEG (NO) keeps only the

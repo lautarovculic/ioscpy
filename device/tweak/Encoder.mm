@@ -16,6 +16,7 @@ BOOL IOSPYH264Available(void) {
 @implementation IOSPYH264Encoder {
     VTCompressionSessionRef _session;
     int _w, _h, _fps;
+    int _kbps;             // bitrate this session was created with
     int64_t _pts;          // monotonic frame index for presentation timestamps
 }
 
@@ -26,7 +27,7 @@ BOOL IOSPYH264Available(void) {
         CFRelease(_session);
         _session = NULL;
     }
-    _w = _h = _fps = 0;
+    _w = _h = _fps = _kbps = 0;
 }
 
 - (void)dealloc {
@@ -47,8 +48,8 @@ BOOL IOSPYH264Available(void) {
     CFRelease(n);
 }
 
-- (BOOL)ensureSessionForWidth:(int)width height:(int)height fps:(int)fps {
-    if (_session && _w == width && _h == height && _fps == fps) {
+- (BOOL)ensureSessionForWidth:(int)width height:(int)height fps:(int)fps bitrateKbps:(int)kbps {
+    if (_session && _w == width && _h == height && _fps == fps && _kbps == kbps) {
         return YES;
     }
     [self invalidate];
@@ -74,6 +75,15 @@ BOOL IOSPYH264Available(void) {
 
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    // One frame of delay, hard.
+    //
+    // The default is kVTUnlimitedFrameDelayCount: the encoder may hold frames as
+    // long as it likes in the compression window before emitting them, which it
+    // does to improve compression. For a mirror that window is pure latency - the
+    // picture sits in the encoder for however many frames it decided to keep.
+    // Setting 1 means frame N-1 must be out before frame N can be encoded, so the
+    // queue can never grow past a single frame.
+    [self setProp:kVTCompressionPropertyKey_MaxFrameDelayCount number:1];
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_ProfileLevel,
                          kVTProfileLevel_H264_Baseline_AutoLevel);
 
@@ -83,21 +93,29 @@ BOOL IOSPYH264Available(void) {
     [self setProp:kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration real:4.0];
     [self setProp:kVTCompressionPropertyKey_ExpectedFrameRate number:fps];
 
-    // Cap bandwidth well under the MJPEG path; screen content stays far below it.
-    int avgBitrate = 8 * 1000 * 1000;
+    // The average is only half the story: VideoToolbox may spend all of it on one
+    // picture. A keyframe measured ~200 KB on this device, which takes 0.4 s on a
+    // 4 Mbit/s link, and every byte behind it in the shared socket - a touch reply
+    // included - waits that long. DataRateLimits is the hard cap that bounds the
+    // worst case, so it is set to half a second's worth of the target rate.
+    int avgBitrate = kbps * 1000;
     [self setProp:kVTCompressionPropertyKey_AverageBitRate number:avgBitrate];
-    int byteCap = (int)((double)avgBitrate / 8.0 * 1.5);
-    NSArray *limits = @[ @(byteCap), @(1.0) ]; // bytes per 1-second window
+    int byteCap = (int)((double)avgBitrate / 8.0 / 2.0); // half a second of bytes
+    if (byteCap < 32 * 1024) {
+        byteCap = 32 * 1024;
+    }
     VTSessionSetProperty(_session, kVTCompressionPropertyKey_DataRateLimits,
-                         (__bridge CFArrayRef)limits);
+                         (__bridge CFArrayRef)@[ @(byteCap), @(0.5) ]);
 
     VTCompressionSessionPrepareToEncodeFrames(_session);
 
     _w = width;
     _h = height;
     _fps = fps;
+    _kbps = kbps;
     _pts = 0;
-    NSLog(@"[ioscpyhook] H.264 session ready %dx%d @%dfps", width, height, fps);
+    NSLog(@"[ioscpyhook] H.264 session ready %dx%d @%dfps, %d kbit/s", width, height, fps,
+          kbps);
     return YES;
 }
 
@@ -112,6 +130,7 @@ static void appendAVCC(NSMutableData *dst, const uint8_t *nal, size_t len) {
                     width:(int)width
                    height:(int)height
                       fps:(int)fps
+              bitrateKbps:(int)kbps
             forceKeyframe:(BOOL)forceKeyframe
                  keyframe:(BOOL *)outKeyframe {
     if (outKeyframe) {
@@ -120,7 +139,7 @@ static void appendAVCC(NSMutableData *dst, const uint8_t *nal, size_t len) {
     if (!surface || width < 2 || height < 2) {
         return nil;
     }
-    if (![self ensureSessionForWidth:width height:height fps:fps]) {
+    if (![self ensureSessionForWidth:width height:height fps:fps bitrateKbps:kbps]) {
         return nil;
     }
 
