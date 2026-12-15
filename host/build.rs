@@ -23,5 +23,18 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreMedia");
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
+
+        // Metal renderer for the window. Separate from the decoder shim because it
+        // is needed only by the on-screen path (not --record, --snapshot, --bench),
+        // and it pulls in Metal and QuartzCore.
+        cc::Build::new()
+            .file("src/metal_view.m")
+            .flag("-fobjc-arc")
+            .compile("ioscpy_metal_view");
+        println!("cargo:rerun-if-changed=src/metal_view.m");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=MetalKit");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=Cocoa");
     }
 }

@@ -195,7 +195,7 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
 
     // Handshake-only diagnostic path, no window.
     if cli.handshake_only {
-        return run_connection_loop(cli, port, &stop, None, None, None);
+        return run_connection_loop(cli, port, &stop, None, None, None, None);
     }
 
     // Grab one frame for testing the stream path.
@@ -225,19 +225,26 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
         }
         println!("soak: running the streaming session for {secs}s, watching for reconnects…");
         let slot = window::new_frame_slot();
-        return run_connection_loop(cli, port, &stop, Some(slot), None, None);
+        return run_connection_loop(cli, port, &stop, Some(slot), None, None, None);
     }
 
     // Set the Dock icon on the main thread before the window opens, otherwise the
     // default executable icon flashes for a moment.
     window::set_app_icon();
 
+    // The window takes the GPU path: frames stay on the surface and the renderer
+    // samples them directly, which is where the CPU cost used to go. The bytes
+    // slot stays empty here; it is what --record and --snapshot feed.
+    #[cfg(target_os = "macos")]
+    let surface_slot = window::new_surface_slot();
     let slot = window::new_frame_slot();
     let (input_tx, input_rx) = mpsc::channel::<input::InputFrame>();
     // iPhone to Mac clipboard text goes from the net thread to the window thread,
     // which owns the pasteboard (and the main thread).
     let (clip_in_tx, clip_in_rx) = mpsc::channel::<String>();
     let net_slot = slot.clone();
+    #[cfg(target_os = "macos")]
+    let net_surface = surface_slot.clone();
     let net_stop = stop.clone();
     let net_cli = cli.clone();
     let net = thread::spawn(move || {
@@ -246,6 +253,8 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
             port,
             &net_stop,
             Some(net_slot),
+            #[cfg(target_os = "macos")]
+            Some(net_surface),
             Some(input_rx),
             Some(clip_in_tx),
         ) {
@@ -255,6 +264,15 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
     });
 
     let window_title = format!("ioscpy v{HOST_VERSION}");
+    #[cfg(target_os = "macos")]
+    let result = window::run_window(
+        &window_title,
+        surface_slot,
+        stop.clone(),
+        input_tx,
+        clip_in_rx,
+    );
+    #[cfg(not(target_os = "macos"))]
     let result = window::run_window(&window_title, slot, stop.clone(), input_tx, clip_in_rx);
     stop.store(true, Ordering::Relaxed);
     let _ = net.join();
@@ -264,11 +282,13 @@ fn cmd_connect(cli: &Cli) -> Result<()> {
 /// Connect, handshake, run the session, and reconnect on drops until `stop` is set.
 /// With a frame sink the session streams video; without one it just holds the
 /// control channel. The `--handshake-only` path returns right after the handshake.
+#[allow(clippy::too_many_arguments)]
 fn run_connection_loop(
     cli: &Cli,
     port: u16,
     stop: &Arc<AtomicBool>,
     frame_sink: Option<window::FrameSlot>,
+    #[cfg(target_os = "macos")] surface_sink: Option<window::SurfaceSlot>,
     input_rx: Option<mpsc::Receiver<input::InputFrame>>,
     clip_in: Option<mpsc::Sender<String>>,
 ) -> Result<()> {
@@ -404,6 +424,8 @@ fn run_connection_loop(
             stream,
             stop.clone(),
             frame_sink.clone(),
+            #[cfg(target_os = "macos")]
+            surface_sink.clone(),
             input_rx.as_ref(),
             clip_in.as_ref(),
             codec,
@@ -464,7 +486,7 @@ fn cmd_snapshot(cli: &Cli, port: u16, path: &str) -> Result<()> {
         protocol::MessageType::StartStream,
         protocol::CHANNEL_CONTROL,
         0,
-        &[protocol::VIDEO_CODEC_MJPEG],
+        &[protocol::VIDEO_CODEC_MJPEG, 0, 0],
     )?;
 
     let deadline = Instant::now() + Duration::from_secs(15);

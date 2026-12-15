@@ -76,6 +76,7 @@ pub fn run_session(
     stream: TcpStream,
     stop: Arc<AtomicBool>,
     frame_sink: Option<FrameSlot>,
+    #[cfg(target_os = "macos")] surface_sink: Option<crate::window::SurfaceSlot>,
     input_rx: Option<&Receiver<InputFrame>>,
     clip_in: Option<&Sender<String>>,
     codec: u8,
@@ -153,7 +154,44 @@ pub fn run_session(
                                     recorder = None;
                                 }
                             }
-                            if let Some(slot) = &sink {
+                            if let Some(sslot) = &surface_sink {
+                                // Mirror path: keep the picture on the GPU. Rotation
+                                // is applied by the renderer's viewport, not by
+                                // rewriting pixels.
+                                let turns =
+                                    video::upright_turns(protocol::video_orientation(flags));
+                                let frame = if flags & protocol::VIDEO_FLAG_H264 != 0 {
+                                    if h264.is_none() {
+                                        h264 = H264Decoder::new();
+                                    }
+                                    match h264.as_mut().and_then(|d| d.decode_surface(data)) {
+                                        Some(surface) => Some(crate::window::SurfaceFrame {
+                                            width: width as usize,
+                                            height: height as usize,
+                                            surface,
+                                            turns,
+                                            received: std::time::Instant::now(),
+                                        }),
+                                        None => {
+                                            reader_keyframe.store(true, Ordering::Relaxed);
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    // MJPEG has no surface form; decode to pixels and
+                                    // let the renderer take the CPU path for it.
+                                    video::decode_jpeg(data).map(|f| {
+                                        crate::window::SurfaceFrame::from_pixels(
+                                            f,
+                                            turns,
+                                            std::time::Instant::now(),
+                                        )
+                                    })
+                                };
+                                if let Some(f) = frame {
+                                    *sslot.lock().unwrap() = Some(f);
+                                }
+                            } else if let Some(slot) = &sink {
                                 let decoded = if flags & protocol::VIDEO_FLAG_H264 != 0 {
                                     if h264.is_none() {
                                         h264 = H264Decoder::new();
