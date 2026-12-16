@@ -1,6 +1,6 @@
 Package: com.ioscpy.device
 Name: ioscpy
-Version: 0.1.5
+Version: 0.2.0
 Architecture: iphoneos-arm
 Description: Mirror and control this device from a computer over USB or Wi-Fi.
 Maintainer: Lautaro Villarreal Culic' <lautaro@lautarovculic.com>
