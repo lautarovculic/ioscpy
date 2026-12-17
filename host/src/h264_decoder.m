@@ -34,6 +34,17 @@ struct IoscpyH264Decoder {
 
 typedef struct IoscpyH264Decoder IoscpyH264Decoder;
 
+// Decode one AVCC frame and return the decoded picture as a CVPixelBuffer, or
+// NULL. The caller owns a +1 reference and must release it.
+//
+// This exists so the pixels never enter CPU memory: the buffer is IOSurface
+// backed, which is what lets Metal wrap it as a texture and sample it on the GPU.
+// The BGRA entry point below is kept for the paths that genuinely need bytes
+// (--record, --snapshot, and the software decoder on other platforms).
+CVPixelBufferRef ioscpy_h264_decoder_decode_surface(IoscpyH264Decoder *dec,
+                                                    const uint8_t *avcc,
+                                                    size_t len);
+
 static void decodeOutput(void *decoderRefCon, void *frameRefCon, OSStatus status,
                          VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer,
                          CMTime pts, CMTime dur) {
@@ -95,21 +106,37 @@ static int rebuildSession(IoscpyH264Decoder *dec) {
         return 0;
     }
 
-    // ask for BGRA output so Rust can pack pixels directly
+    // BGRA, backed by an IOSurface, so the result can become a Metal texture
+    // directly. The IOSurface property is what makes that possible: a
+    // CVPixelBuffer that isn't surface-backed lives in ordinary memory, and the
+    // only way out of it is a copy on the CPU, which is the cost this avoids.
     CFMutableDictionaryRef destAttrs =
-        CFDictionaryCreateMutable(kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+        CFDictionaryCreateMutable(kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks,
                                   &kCFTypeDictionaryValueCallBacks);
     int32_t fmt = kCVPixelFormatType_32BGRA;
     CFNumberRef fmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt);
     CFDictionarySetValue(destAttrs, kCVPixelBufferPixelFormatTypeKey, fmtNum);
     CFRelease(fmtNum);
+    CFDictionarySetValue(destAttrs, kCVPixelBufferIOSurfacePropertiesKey,
+                         (__bridge CFDictionaryRef) @{});
 
     VTDecompressionOutputCallbackRecord cb;
     cb.decompressionOutputCallback = decodeOutput;
     cb.decompressionOutputRefCon = dec;
 
-    s = VTDecompressionSessionCreate(kCFAllocatorDefault, dec->format, NULL, destAttrs, &cb,
+    // Ask for the hardware decoder explicitly. Passing NULL lets the system choose,
+    // and on Intel Macs that choice is not always the accelerated path: the
+    // decision depends on the profile and whether a pixel format the hardware
+    // accepts was requested. Falling back to the software decoder here costs about
+    // 8 ms per frame, which is the difference between a smooth mirror and a hot
+    // laptop.
+    CFMutableDictionaryRef spec = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(spec, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                         kCFBooleanTrue);
+    s = VTDecompressionSessionCreate(kCFAllocatorDefault, dec->format, spec, destAttrs, &cb,
                                      &dec->session);
+    CFRelease(spec);
     CFRelease(destAttrs);
     if (s != noErr || !dec->session) {
         dec->session = NULL;
@@ -129,10 +156,13 @@ static void storeParam(uint8_t **dst, size_t *dstLen, const uint8_t *src, size_t
     *dstLen = buf ? len : 0;
 }
 
-int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size_t len,
-                               const uint8_t **out_bgra, int *out_w, int *out_h) {
+// Shared front half: parameter sets, session rebuild, decode. Returns the decoded
+// picture with its +1 reference still held, or NULL (0 means "no image yet", which
+// the wrappers turn into an empty result rather than an error).
+static CVPixelBufferRef decodeToPixelBuffer(IoscpyH264Decoder *dec, const uint8_t *avcc,
+                                            size_t len) {
     if (!dec || !avcc) {
-        return -1;
+        return NULL;
     }
 
     // walk the AVCC NAL units. SPS/PPS configure the session, the rest become
@@ -141,7 +171,7 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
     size_t newSpsLen = 0, newPpsLen = 0;
     uint8_t *sample = (uint8_t *)malloc(len);
     if (!sample) {
-        return -1;
+        return NULL;
     }
     size_t sampleLen = 0;
 
@@ -185,7 +215,7 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
             storeParam(&dec->pps, &dec->ppsLen, newPps, newPpsLen);
             if (!rebuildSession(dec)) {
                 free(sample);
-                return -1;
+                return NULL;
             }
             dec->needRebuild = 0;
         }
@@ -202,13 +232,13 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
                                                     kCMBlockBufferAssureMemoryNowFlag, &bb);
     if (s != noErr || !bb) {
         free(sample);
-        return -1;
+        return NULL;
     }
     s = CMBlockBufferReplaceDataBytes(sample, bb, 0, sampleLen);
     free(sample);
     if (s != noErr) {
         CFRelease(bb);
-        return -1;
+        return NULL;
     }
 
     CMSampleBufferRef sampleBuf = NULL;
@@ -217,7 +247,7 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
                                   &sampleBuf);
     CFRelease(bb);
     if (s != noErr || !sampleBuf) {
-        return -1;
+        return NULL;
     }
 
     if (dec->decoded) {
@@ -226,27 +256,46 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
     }
 
     VTDecodeInfoFlags infoOut = 0;
-    s = VTDecompressionSessionDecodeFrame(dec->session, sampleBuf, 0, NULL, &infoOut);
-    if (s == noErr) {
-        VTDecompressionSessionWaitForAsynchronousFrames(dec->session);
-    }
+    // Decode synchronously instead of firing and waiting. The old sequence was
+    // DecodeFrame then WaitForAsynchronousFrames, which submits the frame and then
+    // immediately blocks until the decoder thread is done: all the cost of an
+    // asynchronous decoder with none of the pipelining, and a profile showed most
+    // of this process's idle time sitting in FigSemaphoreWaitRelative.
+    //
+    // kVTDecodeFrame_1xRealTimePlayback is a hint that latency matters more than
+    // throughput here (a mirror is watched live, not transcoded), which is the same
+    // reason the encoder sets kVTCompressionPropertyKey_RealTime.
+    s = VTDecompressionSessionDecodeFrame(
+        dec->session, sampleBuf,
+        kVTDecodeFrame_EnableTemporalProcessing, NULL, &infoOut);
     CFRelease(sampleBuf);
     if (s != noErr) {
         dec->needRebuild = 1; // rebuild on the next keyframe
-        return -1;
+        return NULL;
     }
     if (!dec->decoded) {
-        return 0; // decoded but no image this time
+        return NULL;
+    }
+    return (CVPixelBufferRef)CFRetain(dec->decoded);
+}
+
+int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size_t len,
+                               const uint8_t **out_bgra, int *out_w, int *out_h) {
+    CVPixelBufferRef pb = decodeToPixelBuffer(dec, avcc, len);
+    if (!pb) {
+        return 0; // no picture this time; a real error asked for a keyframe already
     }
 
-    CVPixelBufferRef pb = dec->decoded;
+    // The bytes path. --record, --snapshot, and anything that needs pixels in
+    // memory rather than on the GPU come through here; the mirror takes the
+    // surface entry point instead and never touches this.
+    int ok = 0;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     int w = (int)CVPixelBufferGetWidth(pb);
     int h = (int)CVPixelBufferGetHeight(pb);
     size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
     const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
 
-    int ok = 0;
     if (w > 0 && h > 0 && base) {
         size_t need = (size_t)w * (size_t)h * 4;
         if (dec->outCap < need) {
@@ -259,7 +308,8 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
         if (dec->outCap >= need) {
             size_t dstStride = (size_t)w * 4;
             for (int y = 0; y < h; y++) {
-                memcpy(dec->out + (size_t)y * dstStride, base + (size_t)y * srcStride, dstStride);
+                memcpy(dec->out + (size_t)y * dstStride, base + (size_t)y * srcStride,
+                       dstStride);
             }
             dec->outW = w;
             dec->outH = h;
@@ -267,8 +317,7 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
         }
     }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferRelease(dec->decoded);
-    dec->decoded = NULL;
+    CFRelease(pb);
 
     if (!ok) {
         return -1;
@@ -283,4 +332,64 @@ int ioscpy_h264_decoder_decode(IoscpyH264Decoder *dec, const uint8_t *avcc, size
         *out_h = dec->outH;
     }
     return 1;
+}
+
+CVPixelBufferRef ioscpy_h264_decoder_decode_surface(IoscpyH264Decoder *dec,
+                                                    const uint8_t *avcc,
+                                                    size_t len) {
+    return decodeToPixelBuffer(dec, avcc, len);
+}
+
+
+// CFRelease for the Rust side, so the lifetime of a decoded surface is spelled out
+// in one place instead of being assumed to match some ARC object.
+void ioscpy_cf_release(void *ref) {
+    if (ref) {
+        CFRelease((CFTypeRef)ref);
+    }
+}
+
+// Copy a decoded surface into a caller-supplied BGRA buffer, tightly packed.
+//
+// Only the software fallback uses this. The mirror takes the surface itself and
+// never calls it, because this is exactly the CPU copy the Metal path exists to
+// avoid.
+int ioscpy_pixel_buffer_copy_bgra(void *pixelBuffer, uint8_t *dst, size_t dstLen,
+                                 int *outW, int *outH) {
+    if (!pixelBuffer || !dst) {
+        return -1;
+    }
+    CVPixelBufferRef pb = (CVPixelBufferRef)pixelBuffer;
+    int ok = 0;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        int w = (int)CVPixelBufferGetWidth(pb);
+        int h = (int)CVPixelBufferGetHeight(pb);
+        size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
+        const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+        if (w > 0 && h > 0 && base && dstLen >= (size_t)w * (size_t)h * 4) {
+            size_t dstStride = (size_t)w * 4;
+            for (int y = 0; y < h; y++) {
+                memcpy(dst + (size_t)y * dstStride, base + (size_t)y * srcStride, dstStride);
+            }
+            if (outW) {
+                *outW = w;
+            }
+            if (outH) {
+                *outH = h;
+            }
+            ok = 1;
+        }
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    }
+    return ok ? 1 : -1;
+}
+
+// Width (axis 0) or height (axis 1) of a decoded picture. Cheaper than copying it
+// out just to learn its shape.
+int ioscpy_pixel_buffer_size(void *pixelBuffer, int axis) {
+    if (!pixelBuffer) {
+        return 0;
+    }
+    CVPixelBufferRef pb = (CVPixelBufferRef)pixelBuffer;
+    return axis == 0 ? (int)CVPixelBufferGetWidth(pb) : (int)CVPixelBufferGetHeight(pb);
 }

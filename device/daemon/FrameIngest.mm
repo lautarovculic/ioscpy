@@ -38,10 +38,31 @@
     return self;
 }
 
-- (void)setHostFd:(int)fd writeLock:(NSLock *)lock {
+- (BOOL)claimHostFd:(int)fd writeLock:(NSLock *)lock {
     @synchronized(self) {
+        // Only one session can own the relay: the tweak has a single stream and
+        // the frames have to go somewhere specific. A connection that arrives
+        // while another owns it (the Settings pane during a streaming session)
+        // does its own request/response and never sees frames, which is what it
+        // wants anyway.
+        if (_hostFd >= 0) {
+            return NO;
+        }
         _hostFd = fd;
         _hostLock = lock;
+        return YES;
+    }
+}
+
+- (void)releaseHostFd:(int)fd {
+    @synchronized(self) {
+        // Only the owner may clear it: a session that lost the claim must not
+        // detach the one that won.
+        if (_hostFd == fd) {
+            _hostFd = -1;
+            _hostLock = nil;
+            _videoReliable = NO;
+        }
     }
 }
 
@@ -143,7 +164,10 @@
                     }
                     if (hostFd >= 0 && hostLock) {
                         [hostLock lock];
-                        IOSPYWriteFrame(hostFd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO, 0, payload);
+                        // Pass the tweak's send timestamp through: the host uses it
+                        // to measure the real end-to-end delay.
+                        IOSPYWriteFrame(hostFd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO,
+                                        header.seq, payload);
                         [hostLock unlock];
                     }
                 } else {
@@ -179,11 +203,14 @@
     return connected;
 }
 
-- (void)tellTweakStartCodec:(uint8_t)codec {
+- (void)tellTweakStartCodec:(uint8_t)codec bitrateKbps:(uint16_t)kbps {
+    // Payload: codec byte, then the bitrate as 2 big-endian bytes (0 = the
+    // tweak's default). One message so the two always arrive together.
+    uint8_t p[3] = {codec, (uint8_t)(kbps >> 8), (uint8_t)(kbps & 0xff)};
     [_writeLock lock];
     if (_tweakFd >= 0) {
-        NSData *p = [NSData dataWithBytes:&codec length:1];
-        IOSPYWriteFrame(_tweakFd, IOSPYMsgStartStream, IOSPY_CHANNEL_CONTROL, 0, p);
+        IOSPYWriteFrame(_tweakFd, IOSPYMsgStartStream, IOSPY_CHANNEL_CONTROL, 0,
+                        [NSData dataWithBytes:p length:3]);
     }
     [_writeLock unlock];
 }

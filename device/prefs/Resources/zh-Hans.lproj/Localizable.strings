@@ -1,0 +1,63 @@
+/* ioscpy 设置面板，简体中文。
+ *
+ * 键名是固定标识符，不是英文原文；这样改英文措辞不会把翻译悄悄弄坏。
+ * 面板里每一处面向用户的文案都走 Localization.h 的 IOSCPYLocalized()。
+ */
+
+/* 行标题 */
+"WIFI_SECTION" = "Wi-Fi";
+"ENABLE_WIFI" = "启用 Wi-Fi";
+"STATUS" = "状态";
+"PAIRING_CODE" = "配对码";
+"NEW_PAIRING_CODE" = "更换配对码";
+"CONNECTION_SECTION" = "连接";
+"DAEMON" = "守护进程";
+"DEVICE" = "设备";
+"TWEAK" = "插件";
+
+/* Wi-Fi 分区说明 */
+"WIFI_FOOTER" = "让这台 iPhone 通过 Wi-Fi 而不是数据线被投屏和控制。默认关闭；开启期间，守护进程会在网络上等待知道配对码的主机。";
+
+/* 状态值 */
+"STATUS_DAEMON_DOWN" = "守护进程未运行";
+"STATUS_OFF" = "已关闭（仅 USB）";
+"STATUS_LISTENING" = "正在等待主机";
+"STATUS_SAVED_ONLY" = "已保存，重启守护进程后生效";
+
+/* 连接信息 */
+"DAEMON_RUNNING" = "运行中";
+"DAEMON_WITH_PROTOCOL" = "%@（协议 %ld）";
+"DEVICE_UNKNOWN" = "未知";
+"DEVICE_WITH_INJECTION" = "%@，%@";
+"INJECTION_UNKNOWN" = "注入框架未知";
+"TWEAK_LOADED" = "已加载";
+"TWEAK_MISSING" = "未加载（请注销）";
+"VALUE_PLACEHOLDER" = "…";
+
+/* 状态说明（分区页脚） */
+"NOTE_WIFI_OFF" = "Wi-Fi 已关闭；数据线仍然可用。";
+"NOTE_WIFI_SAVED_ONLY" = "Wi-Fi 已保存但未在监听。重启守护进程后生效。";
+"NOTE_WIFI_ON" = "Wi-Fi 已开启。在电脑上用上面的配对码运行 `ioscpy --wifi`。";
+"NOTE_CODE_ROTATED" = "已更换配对码，所有已配对的主机都需要重新配对。";
+
+/* 弹窗 */
+"ALERT_TITLE" = "ioscpy";
+"ALERT_OK" = "好";
+"ERROR_SET_WIFI" = "无法更改 Wi-Fi 设置。";
+"ERROR_ROTATE_CODE" = "无法生成新的配对码。";
+/* 守护进程返回的是英文诊断信息（有意如此：主机端日志统一英文）。这里把它放在
+ * 单独一行，因为真正说明原因的是它。 */
+"ERROR_DETAIL" = "守护进程返回：";
+
+/* 面板标题 */
+"PANE_TITLE" = "ioscpy";
+
+"ENTER_PAIRING_CODE" = "手动填写配对码";
+"ENTER_PAIRING_CODE_TITLE" = "手动填写配对码";
+"ENTER_PAIRING_CODE_MESSAGE" = "输入这台 iPhone 当前的配对码，或者在这里改成你方便记的。任意文字都行，至少 4 个字符。";
+"ENTER_PAIRING_CODE_PLACEHOLDER" = "例如 我的iPhone";
+"ALERT_SAVE" = "保存";
+"ALERT_CANCEL" = "取消";
+"ERROR_EMPTY_CODE" = "请输入配对码。";
+"ERROR_SET_CODE" = "无法保存配对码。";
+"NOTE_CODE_SET" = "配对码已更新。之前配对过的主机需要重新输入新的码。";

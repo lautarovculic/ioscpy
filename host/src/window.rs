@@ -22,10 +22,54 @@ use crate::sidebar;
 use crate::video::DecodedFrame;
 
 /// Where the network thread drops the most recent decoded frame (latest only).
+///
+/// The bytes variant is what `--record`, `--snapshot` and the software paths use.
 pub type FrameSlot = Arc<Mutex<Option<DecodedFrame>>>;
 
 pub fn new_frame_slot() -> FrameSlot {
     Arc::new(Mutex::new(None))
+}
+
+/// The mirror's frame slot: a decoded picture that still lives on the GPU.
+///
+/// Separate from `FrameSlot` because the two cannot be the same thing without
+/// paying for the copy this path exists to avoid: turning a CVPixelBuffer into a
+/// `Vec<u32>` is exactly the work Metal renders around.
+#[cfg(target_os = "macos")]
+pub type SurfaceSlot = Arc<Mutex<Option<SurfaceFrame>>>;
+
+/// One decoded frame, held as a GPU surface.
+#[cfg(target_os = "macos")]
+pub struct SurfaceFrame {
+    pub surface: crate::h264::PixelSurface,
+    pub width: usize,
+    pub height: usize,
+    /// Quarter turns needed to show it upright (portrait capture, rotated display).
+    pub turns: u8,
+    /// When the payload arrived off the wire. Used to measure how long a frame
+    /// spends waiting between being received and being presented.
+    pub received: std::time::Instant,
+}
+
+#[cfg(target_os = "macos")]
+pub fn new_surface_slot() -> SurfaceSlot {
+    Arc::new(Mutex::new(None))
+}
+
+#[cfg(target_os = "macos")]
+impl SurfaceFrame {
+    /// MJPEG arrives as pixels, not a surface. Kept as pixels and drawn through
+    /// the same renderer with a texture upload, so the window has one path for
+    /// presenting and only the source of the image differs.
+    pub fn from_pixels(frame: DecodedFrame, turns: u8, received: std::time::Instant) -> Self {
+        SurfaceFrame {
+            surface: crate::h264::PixelSurface::from_pixels(frame.buf, frame.width, frame.height),
+            width: frame.width,
+            height: frame.height,
+            turns,
+            received,
+        }
+    }
 }
 
 fn send_action(tx: &Sender<InputFrame>, action: SystemAction) {
@@ -251,6 +295,115 @@ fn install_key_monitor(tx: Sender<InputFrame>, clip: Arc<Mutex<ClipState>>) {
 
 #[cfg(not(target_os = "macos"))]
 fn install_key_monitor(_tx: Sender<InputFrame>, _clip: Arc<Mutex<ClipState>>) {}
+
+/// Clicks the Mac delivered since the last frame, in order.
+///
+/// minifb is poll based: it drains every pending `NSEvent` inside `update()` and
+/// only then leaves `get_mouse_down()` reflecting the *final* state. A quick tap
+/// produces `mouseDown` and `mouseUp` in the same drain, so a frame that polls
+/// afterwards sees the button already up and the tap disappears; only a press
+/// held across a frame boundary ever registers. That is why a trackpad tap needs
+/// physical pressure (which holds the press longer) while dragging works fine.
+///
+/// This monitor records the edges as they arrive instead of sampling a level.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ClickQueue {
+    events: Mutex<Vec<ClickEvent>>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+enum ClickEvent {
+    Down(f32, f32),
+    Up(f32, f32),
+}
+
+#[cfg(target_os = "macos")]
+impl ClickQueue {
+    fn push(&self, event: ClickEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn drain(&self) -> Vec<ClickEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+/// The queue the macOS monitor fills. Only macOS has a producer, so the static (and
+/// the whole click path in pump_input) is macOS-only.
+#[cfg(target_os = "macos")]
+static CLICKS: std::sync::OnceLock<Arc<ClickQueue>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn click_queue() -> Arc<ClickQueue> {
+    CLICKS
+        .get_or_init(|| Arc::new(ClickQueue::default()))
+        .clone()
+}
+
+/// Watch the window's own press/release events and queue them for `pump_input`.
+///
+/// A local monitor runs before the event is dispatched, so these edges are
+/// recorded even though minifb will clear the button state a moment later. The
+/// event is passed through untouched: the window still needs its normal handling.
+#[cfg(target_os = "macos")]
+fn install_click_monitor() {
+    use block::ConcreteBlock;
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    const NS_EVENT_MASK_LEFT_DOWN: u64 = 1 << 1;
+    const NS_EVENT_MASK_LEFT_UP: u64 = 1 << 2;
+
+    let queue = click_queue();
+    let handler = ConcreteBlock::new(move |event: *mut Object| -> *mut Object {
+        unsafe {
+            // 1 = NSEventTypeLeftMouseDown, 4 = NSEventTypeLeftMouseUp.
+            let kind: u64 = msg_send![event, type];
+            let is_down = match kind {
+                1 => true,
+                4 => false,
+                _ => return event,
+            };
+            // locationInWindow is bottom-left origin; the touch mapping wants
+            // top-left. Flip using the same content height minifb uses for its
+            // own mouse position, so both paths agree to the pixel.
+            let point: cocoa::foundation::NSPoint = msg_send![event, locationInWindow];
+            let window: *mut Object = msg_send![event, window];
+            let height: f64 = if window.is_null() {
+                0.0
+            } else {
+                const TITLED: u64 = 1 << 0;
+                let frame: cocoa::foundation::NSRect = msg_send![window, frame];
+                let content: cocoa::foundation::NSRect = msg_send![
+                    class!(NSWindow),
+                    contentRectForFrameRect: frame
+                    styleMask: TITLED
+                ];
+                content.size.height
+            };
+            let x = point.x as f32;
+            let y = (height - point.y as f64) as f32;
+            queue.push(if is_down {
+                ClickEvent::Down(x, y)
+            } else {
+                ClickEvent::Up(x, y)
+            });
+        }
+        event
+    });
+    let handler = handler.copy();
+    unsafe {
+        let _: *mut Object = msg_send![class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: NS_EVENT_MASK_LEFT_DOWN | NS_EVENT_MASK_LEFT_UP
+            handler: &*handler];
+    }
+    std::mem::forget(handler);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_click_monitor() {}
 
 /// Forwards typed characters from minifb's input callback to the device as text.
 /// It tracks Ctrl from the same key-event stream (via `set_key_state`) and drops
@@ -495,6 +648,19 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
     let x_off = (content_w - dw) / 2;
     let y_off = (out_h - dh) / 2;
 
+    // 1:1 is the common case (the window opens at the frame's own size), and a
+    // convolution filter over a scale of exactly 1 is pure waste: it multiplies
+    // and accumulates a kernel that reduces to picking one pixel. A row copy is
+    // the same picture.
+    if src.width == dw && src.height == dh {
+        for y in 0..dh {
+            let src_row = &src.buf[y * src.width..(y + 1) * src.width];
+            let dst_start = (y + y_off) * stride + x_off;
+            dst[dst_start..dst_start + dw].copy_from_slice(src_row);
+        }
+        return;
+    }
+
     let inv_x = src.width as f32 / dw as f32;
     let inv_y = src.height as f32 / dh as f32;
     let last_x = src.width - 1;
@@ -524,6 +690,46 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
     }
 }
 
+/// Zero everything outside the rectangle the content scaler fills: the bars above
+/// and below the fitted frame, and the margins either side.
+///
+/// The window buffer is reused across frames, and only the scaler's rectangle is
+/// rewritten each time, so without this a frame with a different aspect ratio
+/// would leave the previous one showing in those regions. It walks the border
+/// bands rather than the whole buffer, which is what makes dropping the
+/// clear()+resize() worth doing.
+fn clear_letterbox(buf: &mut [u32], stride: usize, content_w: usize, src_w: usize, src_h: usize) {
+    if stride == 0 || buf.is_empty() {
+        return;
+    }
+    let total_h = buf.len() / stride;
+    let scale = (content_w as f32 / src_w.max(1) as f32).min(total_h as f32 / src_h.max(1) as f32);
+    let dw = ((src_w as f32 * scale) as usize).clamp(1, content_w);
+    let dh = ((src_h as f32 * scale) as usize).clamp(1, total_h);
+    let x_off = (content_w - dw) / 2;
+    let y_off = (total_h - dh) / 2;
+
+    // Full-width bands above and below the picture.
+    for row in (0..y_off).chain(y_off + dh..total_h) {
+        let start = row * stride;
+        buf[start..start + stride].fill(0);
+    }
+    // Margins beside it. The sidebar occupies everything from content_w on, so
+    // stop at content_w.
+    if x_off > 0 || x_off + dw < content_w {
+        for row in y_off..y_off + dh {
+            let start = row * stride;
+            if x_off > 0 {
+                buf[start..start + x_off].fill(0);
+            }
+            let right = start + x_off + dw;
+            if right < start + content_w {
+                buf[right..start + content_w].fill(0);
+            }
+        }
+    }
+}
+
 /// Options for `scale_frame_fast`. Bilinear is closer to the scalar fallback
 /// and cheaper than the crate's default Lanczos3 (1.9-2.4x faster in our
 /// measurements; the ratio depends on the CPU). It isn't bit-exact with
@@ -531,8 +737,12 @@ fn scale_frame(src: &DecodedFrame, content_w: usize, out_h: usize, stride: usize
 /// `bilerp` always samples 2 taps. Alpha is ignored because frames carry
 /// 0x00RRGGBB, and premultiplying by a zero alpha would black out the picture.
 fn fast_resize_options() -> ResizeOptions {
+    // Interpolation, not Convolution: bilinear only ever needs a fixed 2x2 kernel,
+    // and `Interpolation` is the variant that says so. `Convolution` computes a
+    // per-output-pixel kernel from the scale factor, which buys nothing here and
+    // showed up in a profile as the largest single CPU consumer in the process.
     ResizeOptions::new()
-        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear))
         .use_alpha(false)
 }
 
@@ -557,6 +767,18 @@ fn scale_frame_fast(
     let dh = ((src.height as f32 * scale) as usize).clamp(1, out_h);
     let x_off = (content_w - dw) / 2;
     let y_off = (out_h - dh) / 2;
+
+    // 1:1 needs no filter. This is the normal case: the window opens at the
+    // frame's own size, and a convolution over scale == 1 still runs a kernel per
+    // pixel. Copy the rows instead.
+    if src.width == dw && src.height == dh {
+        for y in 0..dh {
+            let src_row = &src.buf[y * src.width..(y + 1) * src.width];
+            let dst_start = (y + y_off) * stride + x_off;
+            dst[dst_start..dst_start + dw].copy_from_slice(src_row);
+        }
+        return true;
+    }
 
     let src_bytes: &[u8] = bytemuck::cast_slice(&src.buf);
     let Ok(src_img) = ImageRef::new(
@@ -608,7 +830,362 @@ fn bilerp(p00: u32, p10: u32, p01: u32, p11: u32, wx: f32, wy: f32) -> u32 {
 
 /// Run the window loop on the calling (main) thread until the window closes or
 /// `stop` is set. Blits the latest frame and forwards input each iteration.
+/// The Metal renderer, as the shim in metal_view.m exposes it.
+///
+/// The handle is opaque: the shim owns the layer, the pipeline and the texture
+/// cache, and this only decides what to draw and when.
+#[cfg(target_os = "macos")]
+mod metal {
+    use std::ffi::c_void;
+
+    pub struct Renderer {
+        raw: *mut c_void,
+    }
+
+    extern "C" {
+        fn ioscpy_renderer_new(
+            ns_window: *mut c_void,
+            content_view: *mut c_void,
+            width: i32,
+            height: i32,
+        ) -> *mut c_void;
+        fn ioscpy_renderer_set_content(
+            handle: *mut c_void,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            clear_r: f32,
+            clear_g: f32,
+            clear_b: f32,
+        );
+        fn ioscpy_renderer_sync_size(handle: *mut c_void);
+        fn ioscpy_renderer_set_sidebar(handle: *mut c_void, pixels: *const c_void, w: i32, h: i32);
+        fn ioscpy_renderer_drawable_size(handle: *mut c_void, w: *mut i32, h: *mut i32) -> i32;
+        fn ioscpy_renderer_submit_surface(handle: *mut c_void, pixel_buffer: *mut c_void);
+        fn ioscpy_renderer_draw(handle: *mut c_void) -> i32;
+        fn ioscpy_renderer_free(handle: *mut c_void);
+    }
+
+    impl Renderer {
+        /// Attach a layer-backed view over the window's content view.
+        ///
+        /// Takes the NSWindow pointer minifb hands out and its content view; the
+        /// view is *not* replaced, because minifb still owns the event handling.
+        pub fn new(window: &minifb::Window, width: usize, height: usize) -> Option<Self> {
+            let ns_window = window.get_window_handle();
+            if ns_window.is_null() {
+                return None;
+            }
+            let raw = unsafe {
+                ioscpy_renderer_new(
+                    ns_window,
+                    content_view(ns_window),
+                    width as i32,
+                    height as i32,
+                )
+            };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Renderer { raw })
+            }
+        }
+
+        /// Tell the renderer where the picture goes, in drawable pixels from the
+        /// top left.
+        ///
+        /// The drawable is sized from the view (which the window server may put on
+        /// a 2x display), so its size is read back rather than assumed: the window's
+        /// point size is not the number of pixels being drawn.
+        pub fn set_content(&self, x: i32, y: i32, w: i32, h: i32) {
+            unsafe {
+                ioscpy_renderer_set_content(self.raw, x, y, w, h, 0.08, 0.08, 0.09);
+            }
+        }
+
+        /// Upload the sidebar strip (0xAARRGGBB u32 pixels, w*h).
+        pub fn set_sidebar(&self, pixels: &[u32], w: usize, h: usize) {
+            if w == 0 || h == 0 || pixels.len() < w * h {
+                return;
+            }
+            unsafe {
+                ioscpy_renderer_set_sidebar(
+                    self.raw,
+                    pixels.as_ptr().cast::<c_void>(),
+                    w as i32,
+                    h as i32,
+                )
+            }
+        }
+
+        /// Sync the drawable to the view's size and return it in pixels.
+        pub fn sync_size(&self) -> (i32, i32) {
+            unsafe {
+                ioscpy_renderer_sync_size(self.raw);
+                let mut w = 0;
+                let mut h = 0;
+                ioscpy_renderer_drawable_size(self.raw, &mut w, &mut h);
+                (w, h)
+            }
+        }
+
+        /// Hand over a decoded picture. Takes ownership of the reference.
+        pub fn submit(&self, pixel_buffer: *mut c_void) {
+            unsafe { ioscpy_renderer_submit_surface(self.raw, pixel_buffer) }
+        }
+
+        /// Draw the pending frame. False when there was nothing to draw.
+        pub fn draw(&self) -> bool {
+            unsafe { ioscpy_renderer_draw(self.raw) != 0 }
+        }
+    }
+
+    impl Drop for Renderer {
+        fn drop(&mut self) {
+            unsafe { ioscpy_renderer_free(self.raw) }
+        }
+    }
+
+    /// contentView of an NSWindow.
+    ///
+    /// The selector has to come from the runtime. Passing a C string straight to
+    /// objc_msgSend "works" only by accident: the runtime compares the pointer it
+    /// is given against its own interned selectors, and aborts when it doesn't
+    /// match ("selector does not match selector known to Objective C runtime").
+    fn content_view(ns_window: *mut c_void) -> *mut c_void {
+        unsafe {
+            let name = sel_registerName(c"contentView".as_ptr());
+            objc_msg(ns_window, name)
+        }
+    }
+
+    extern "C" {
+        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
+        #[link_name = "objc_msgSend"]
+        fn objc_msg(receiver: *mut c_void, selector: *mut c_void) -> *mut c_void;
+    }
+}
+
+/// The mirror window: minifb owns the window and its events, a CAMetalLayer over
+/// its content view does the pixels.
+///
+/// The alternative is what this replaced, and it was expensive for a reason that
+/// has nothing to do with video: every frame had to be assembled in CPU memory at
+/// the window's backing resolution, then handed to minifb, which copied it into a
+/// Metal texture anyway. A 2x retina window means ~14 MB per frame, four times the
+/// pixels of the picture, all of it touched by the CPU.
+///
+/// Here the decoded picture stays in the CVPixelBuffer the decoder produced, which
+/// is IOSurface backed and therefore already a texture as far as Metal is
+/// concerned. Nothing but the final composite touches it, and the GPU does that.
+#[cfg(target_os = "macos")]
 pub fn run_window(
+    title: &str,
+    frames: SurfaceSlot,
+    stop: Arc<AtomicBool>,
+    input_tx: Sender<InputFrame>,
+    clip_in: Receiver<String>,
+) -> Result<()> {
+    let first = match wait_for_first_surface(&frames, &stop) {
+        Some(f) => f,
+        None => return Ok(()),
+    };
+
+    let (sw, sh) = screen_visible_size();
+    let (sw, sh) = (sw as f32, sh as f32);
+    let long = first.width.max(first.height).max(1) as f32;
+    let short = first.width.min(first.height).max(1) as f32;
+    let display_scale = ((sh * 0.92) / long).min((sw * 0.92) / short);
+    let (win_w, win_h) = scaled_fit(first.width, first.height, display_scale, sidebar::WIDTH);
+    let mut window = open_window(title, win_w, win_h)?;
+
+    let mut renderer = match metal::Renderer::new(&window, win_w, win_h) {
+        Some(r) => r,
+        None => {
+            // No Metal: fall back rather than showing a blank window. The renderer
+            // is the fast path, not the only path.
+            crate::warn!("could not create the Metal renderer; falling back to software");
+            // Same window loop, pixels recovered from the surface. Slower, but a
+            // failure here should not mean no picture at all.
+            let pixels = new_frame_slot();
+            let src = frames.clone();
+            let px = pixels.clone();
+            let stop_fb = stop.clone();
+            std::thread::spawn(move || {
+                while !stop_fb.load(Ordering::Relaxed) {
+                    if let Some(f) = src.lock().unwrap().take() {
+                        // to_pixels handles both kinds: MJPEG already has pixels, and
+                        // an H.264 surface is copied out here, which is the cost this
+                        // whole path exists to avoid but is still better than no
+                        // picture at all.
+                        if let Some((buf, w, h)) = f.surface.to_pixels() {
+                            *px.lock().unwrap() = Some(DecodedFrame {
+                                buf,
+                                width: w,
+                                height: h,
+                            });
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            return run_window_software(title, pixels, stop, input_tx, clip_in);
+        }
+    };
+
+    let clip = Arc::new(Mutex::new(ClipState::default()));
+    install_key_monitor(input_tx.clone(), clip.clone());
+    install_click_monitor();
+    attach_text_input(&mut window, &input_tx);
+
+    // The picture's own size, used for touch mapping. Kept separate from the
+    // window size because the renderer letterboxes it.
+    let base_dims = (first.width, first.height);
+    let mut dims = base_dims;
+    let mut last_dims = base_dims;
+    let mut turns = first.turns;
+    let mut input = InputState::default();
+    let mut last_clip_poll = Instant::now();
+    let mut sidebar_px: Vec<u32> = Vec::new();
+    let mut last_sidebar = None;
+    let mut pending = Some(first);
+    let mut last_size = window.get_size();
+    let mut frame_age_sum = 0.0f64;
+    let mut frame_age_count = 0u32;
+    let mut age_report = Instant::now();
+
+    while window.is_open() && !stop.load(Ordering::Relaxed) {
+        if let Some(f) = frames.lock().unwrap().take() {
+            dims = (f.width, f.height);
+            turns = f.turns;
+            // Age at the moment of drawing: the frame waited for the window loop
+            // (at most a tick) plus however long the decoder took.
+            frame_age_sum += f.received.elapsed().as_secs_f64() * 1000.0;
+            frame_age_count += 1;
+            pending = Some(f);
+        }
+
+        // Rotation changes the picture's shape, so the window has to follow or the
+        // phone ends up with bars on the wrong sides. minifb won't track a
+        // programmatic resize, so a fresh window is the reliable way to follow it,
+        // and the renderer has to be rebuilt with it: it is attached to that
+        // window's view.
+        if dims != last_dims {
+            last_dims = dims;
+            let (nw, nh) = scaled_fit(dims.0, dims.1, display_scale, sidebar::WIDTH);
+            let pos = window.get_position();
+            if let Ok(mut w) = open_window(title, nw, nh) {
+                w.set_position(pos.0, pos.1);
+                attach_text_input(&mut w, &input_tx);
+                window = w;
+                match metal::Renderer::new(&window, nw, nh) {
+                    Some(r) => renderer = r,
+                    None => {
+                        // Losing Metal mid-session is not worth a second fallback
+                        // path; say so and stop rather than mirror nothing.
+                        crate::warn!("could not rebuild the Metal renderer after rotating");
+                        break;
+                    }
+                }
+                // A new layer has no sidebar texture, so force the upload.
+                sidebar_px.clear();
+                last_sidebar = None;
+            }
+        }
+
+        let (gw, gh) = window.get_size();
+        if (gw, gh) != last_size {
+            last_size = (gw, gh);
+        }
+        let content_w = gw.saturating_sub(sidebar::WIDTH).max(1);
+
+        let input_ctx = InputCtx {
+            content_w,
+            win_h: gh,
+            tx: &input_tx,
+            clip: &clip,
+        };
+        // Touch mapping needs a DecodedFrame's dimensions; the surface path has
+        // them without the pixels, so pass the shape through a stub.
+        let (nx, ny) = window.get_mouse_pos(MouseMode::Clamp).unwrap_or((0.0, 0.0));
+        pump_input_surface(&window, dims, turns, &mut input, &input_ctx, (nx, ny));
+
+        // The picture occupies everything left of the sidebar strip. The drawable
+        // is the picture's own size (1x), and the window server scales it up, so
+        // the geometry here is in device pixels rather than window points.
+        let _ = (&mut sidebar_px, &mut last_sidebar);
+        // The picture fills everything left of the sidebar strip. Work in the
+        // drawable's own pixels: it is sized from the view, so on a 2x display it is
+        // twice the window's point size, and mixing the two puts the picture at
+        // half scale in the top-left corner.
+        let (drawable_w, drawable_h) = renderer.sync_size();
+        if drawable_w > 0 && drawable_h > 0 {
+            let sb_px =
+                (sidebar::WIDTH as f32 * drawable_w as f32 / gw.max(1) as f32).round() as i32;
+            renderer.set_content(0, 0, (drawable_w - sb_px).max(1), drawable_h.max(1));
+
+            // The strip is a fixed 56 points wide, drawn at the drawable's scale so
+            // it stays sharp on a retina display.
+            let scale = drawable_w as f32 / gw.max(1) as f32;
+            let strip_w = (sidebar::WIDTH as f32 * scale).round().max(1.0) as usize;
+            if last_sidebar != input.sidebar_down || sidebar_px.is_empty() {
+                sidebar_px.clear();
+                sidebar_px.resize(strip_w * drawable_h as usize, 0);
+                sidebar::draw_into(
+                    &mut sidebar_px,
+                    strip_w,
+                    0,
+                    strip_w,
+                    drawable_h as usize,
+                    input.sidebar_down,
+                );
+                renderer.set_sidebar(&sidebar_px, strip_w, drawable_h as usize);
+                last_sidebar = input.sidebar_down;
+            }
+        }
+        if let Some(frame) = pending.take() {
+            // Ownership moves to the renderer: it holds the surface until the GPU
+            // has drawn it. Passing the borrowed pointer here and letting `frame`
+            // drop at the end of this block released the same buffer twice.
+            renderer.submit(frame.surface.into_raw());
+        }
+        renderer.draw();
+
+        if crate::logging::debug_enabled()
+            && age_report.elapsed().as_secs() >= 2
+            && frame_age_count > 0
+        {
+            crate::info!(
+                "presented {:.1} fps, frame age {:.0} ms",
+                frame_age_count as f64 / age_report.elapsed().as_secs_f64(),
+                frame_age_sum / frame_age_count as f64
+            );
+            frame_age_sum = 0.0;
+            frame_age_count = 0;
+            age_report = Instant::now();
+        }
+
+        // Keep the event loop alive on frames with nothing new to show.
+        window.update();
+
+        if last_clip_poll.elapsed() >= Duration::from_millis(300) {
+            last_clip_poll = Instant::now();
+            poll_clipboard(&input_tx, &clip);
+        }
+        while let Ok(text) = clip_in.try_recv() {
+            apply_remote_clipboard(&text, &clip);
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The minifb loop: assemble the frame in CPU memory and hand minifb a `&[u32]`.
+///
+/// Used off macOS always, and on macOS as the fallback when Metal is unavailable.
+fn run_window_software(
     title: &str,
     frames: FrameSlot,
     stop: Arc<AtomicBool>,
@@ -633,6 +1210,8 @@ pub fn run_window(
     let mut window = open_window(title, win_w, win_h)?;
     let clip = Arc::new(Mutex::new(ClipState::default()));
     install_key_monitor(input_tx.clone(), clip.clone());
+    // Must be installed before the loop runs so the first tap is captured too.
+    install_click_monitor();
     attach_text_input(&mut window, &input_tx);
 
     let mut current = first;
@@ -648,6 +1227,9 @@ pub fn run_window(
     let mut last_size = window.get_size();
     let mut last_sidebar = None;
     let mut resizer = Resizer::new();
+    // What the content scaler wrote last frame, so the letterbox can be cleared
+    // selectively instead of zeroing the whole buffer.
+    let mut letterbox: Option<(usize, usize, usize)> = None;
     let resizer_opts = fast_resize_options();
     let mut scale_scratch: Vec<u32> = Vec::new();
     while window.is_open() && !stop.load(Ordering::Relaxed) {
@@ -714,8 +1296,21 @@ pub fn run_window(
             let sb_px = ((sidebar::WIDTH as f32 * bs * down).round() as usize).max(1);
             let stride = content_px + sb_px;
 
-            combined.clear();
-            combined.resize(stride * total_h, 0);
+            // Resize only when the geometry changed. clear() followed by resize()
+            // zeroed the entire buffer every frame (several MB at retina size) and
+            // then the scaler wrote over it, which the profile showed as a large
+            // bzero.
+            let needed = stride * total_h;
+            if combined.len() != needed {
+                combined.resize(needed, 0);
+                letterbox = None; // a fresh buffer has nothing showing through
+            }
+            if let Some((px, dw, dh)) = letterbox {
+                // Bars and margins the scaler won't touch this time. Reused buffer,
+                // so a frame with a different aspect (rotation, another device)
+                // would otherwise leave the previous picture visible there.
+                clear_letterbox(&mut combined, stride, px, dw, dh);
+            }
             if !scale_frame_fast(
                 &current,
                 content_px,
@@ -728,6 +1323,7 @@ pub fn run_window(
             ) {
                 scale_frame(&current, content_px, total_h, stride, &mut combined);
             }
+            letterbox = Some((content_px, current.width, current.height));
             sidebar::draw_into(
                 &mut combined,
                 stride,
@@ -762,6 +1358,17 @@ pub fn run_window(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn run_window(
+    title: &str,
+    frames: FrameSlot,
+    stop: Arc<AtomicBool>,
+    input_tx: Sender<InputFrame>,
+    clip_in: Receiver<String>,
+) -> Result<()> {
+    run_window_software(title, frames, stop, input_tx, clip_in)
+}
+
 #[derive(Default)]
 struct InputState {
     touching: bool,
@@ -787,6 +1394,28 @@ struct InputCtx<'a> {
 /// starts in the sidebar strip, a button action. Keyboard shortcuts are
 /// handled separately by the event monitor.
 fn pump_input(window: &Window, frame: &DecodedFrame, state: &mut InputState, ctx: &InputCtx) {
+    // macOS delivers real edges through the click monitor, so a tap shorter than
+    // a frame is still a tap. Everywhere else the polled button state is all
+    // minifb gives us, and holding still works there.
+    #[cfg(target_os = "macos")]
+    {
+        let queue = click_queue();
+        let events = queue.drain();
+        if !events.is_empty() {
+            for event in events {
+                match event {
+                    ClickEvent::Down(x, y) => begin_press((x, y), frame, state, ctx),
+                    ClickEvent::Up(x, y) => end_press((x, y), state, ctx),
+                }
+            }
+            // The edges are the whole story for this frame: never also fall
+            // through to the polled path below, or a press would be reported
+            // twice (once from the edge, once from the sample). Moves during a
+            // drag arrive on later frames, where the queue is empty.
+            return;
+        }
+    }
+
     let down = window.get_mouse_down(MouseButton::Left);
 
     if !down {
@@ -830,17 +1459,141 @@ fn pump_input(window: &Window, frame: &DecodedFrame, state: &mut InputState, ctx
     handle_fresh_press(pos, frame, state, ctx);
 }
 
+/// Finish the current press: lift the finger, or release a sidebar button.
+///
+/// Always uses the last known position so a release outside the window still
+/// closes the stroke.
+#[cfg(target_os = "macos")]
+fn end_press(_pos: (f32, f32), state: &mut InputState, ctx: &InputCtx) {
+    if state.touching {
+        send_touch(ctx.tx, TouchPhase::Up, state.last.0, state.last.1);
+        state.touching = false;
+    }
+    state.sidebar_down = None;
+}
+
+/// Start a press at `pos`: a touch-down on the screen, or a sidebar action.
+#[cfg(target_os = "macos")]
+fn begin_press(pos: (f32, f32), frame: &DecodedFrame, state: &mut InputState, ctx: &InputCtx) {
+    handle_fresh_press(pos, frame, state, ctx);
+}
+
 /// A press that wasn't already tracked as a touch or a held button: route it
 /// to a touch-down or a sidebar button depending on where it landed.
+/// Block until the network thread has produced a frame (or the run was stopped).
+///
+/// The window cannot be sized before it knows the picture's shape, so this is the
+/// same wait the bytes path does, just on the other slot.
+#[cfg(target_os = "macos")]
+fn wait_for_first_surface(frames: &SurfaceSlot, stop: &Arc<AtomicBool>) -> Option<SurfaceFrame> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(f) = frames.lock().unwrap().take() {
+            return Some(f);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// Drive touch input from the same polled state the minifb path uses, against a
+/// picture whose pixels live on the GPU.
+#[cfg(target_os = "macos")]
+fn pump_input_surface(
+    window: &Window,
+    dims: (usize, usize),
+    turns: u8,
+    state: &mut InputState,
+    ctx: &InputCtx,
+    _pos_hint: (f32, f32),
+) {
+    // Rotation is applied by the renderer, so the touchable shape is the picture's
+    // shape with the same quarter turns applied. Mismatching them would put every
+    // touch a quarter turn away from where the user pressed.
+    let shown = if turns % 2 == 1 {
+        (dims.1, dims.0)
+    } else {
+        dims
+    };
+
+    // Edge queue first: a tap that begins and ends inside one frame is invisible to
+    // the polled state (see ClickQueue).
+    #[cfg(target_os = "macos")]
+    {
+        let queue = click_queue();
+        let events = queue.drain();
+        if !events.is_empty() {
+            for event in events {
+                match event {
+                    ClickEvent::Down(x, y) => handle_fresh_press_dims((x, y), shown, state, ctx),
+                    ClickEvent::Up(_, _) => end_press_dims(state, ctx),
+                }
+            }
+            return;
+        }
+    }
+
+    let down = window.get_mouse_down(MouseButton::Left);
+    if !down {
+        if state.touching {
+            send_touch(ctx.tx, TouchPhase::Up, state.last.0, state.last.1);
+            state.touching = false;
+        }
+        state.sidebar_down = None;
+        return;
+    }
+    let Some(pos) = window.get_mouse_pos(MouseMode::Clamp) else {
+        return;
+    };
+    if state.touching {
+        let (nx, ny) = map_to_norm(pos.0, pos.1, ctx.content_w, ctx.win_h, shown.0, shown.1);
+        if (nx - state.last.0).abs() > 0.001 || (ny - state.last.1).abs() > 0.001 {
+            send_touch(ctx.tx, TouchPhase::Move, nx, ny);
+        }
+        state.last = (nx, ny);
+        return;
+    }
+    if state.sidebar_down.is_some() {
+        return;
+    }
+    handle_fresh_press_dims(pos, shown, state, ctx);
+}
+
+/// Finish a press on the surface path.
+#[cfg(target_os = "macos")]
+fn end_press_dims(state: &mut InputState, ctx: &InputCtx) {
+    if state.touching {
+        send_touch(ctx.tx, TouchPhase::Up, state.last.0, state.last.1);
+        state.touching = false;
+    }
+    state.sidebar_down = None;
+}
+
+/// A press on the minifb pixel path.
 fn handle_fresh_press(
     pos: (f32, f32),
     frame: &DecodedFrame,
     state: &mut InputState,
     ctx: &InputCtx,
 ) {
+    handle_fresh_press_dims(pos, (frame.width, frame.height), state, ctx);
+}
+
+/// Input for the surface path, where the picture's dimensions are known but its
+/// pixels are not (they are on the GPU). Touch mapping only ever needed the shape,
+/// so this is the same logic with the frame replaced by a width and height.
+fn handle_fresh_press_dims(
+    pos: (f32, f32),
+    dims: (usize, usize),
+    state: &mut InputState,
+    ctx: &InputCtx,
+) {
     let (mx, my) = pos;
     if (mx as usize) < ctx.content_w {
-        let (nx, ny) = map_to_norm(mx, my, ctx.content_w, ctx.win_h, frame.width, frame.height);
+        let (nx, ny) = map_to_norm(mx, my, ctx.content_w, ctx.win_h, dims.0, dims.1);
         send_touch(ctx.tx, TouchPhase::Down, nx, ny);
         state.touching = true;
         state.last = (nx, ny);
@@ -851,6 +1604,9 @@ fn handle_fresh_press(
 }
 
 fn send_touch(tx: &Sender<InputFrame>, phase: TouchPhase, x: f32, y: f32) {
+    // Under --debug this is the quickest way to tell a lost click (no DOWN at
+    // all) from a mis-mapped one (DOWN at the wrong coordinates).
+    crate::debug!("touch {:?} at {:.3}, {:.3}", phase, x, y);
     let _ = tx.send(InputFrame::new(
         MessageType::InputTouch,
         protocol::encode_touch(phase, 0, x, y),
@@ -871,6 +1627,47 @@ fn wait_for_first_frame(frames: &FrameSlot, stop: &Arc<AtomicBool>) -> Option<De
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applying the queue exactly once per frame is what makes a tap one DOWN
+    /// and one UP. If the polled fallback ran on the same frame the touch would
+    /// be reported twice, which shows up on the device as a double tap.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tap_events_are_not_replayed() {
+        let queue = ClickQueue::default();
+        queue.push(ClickEvent::Down(1.0, 2.0));
+        queue.push(ClickEvent::Up(1.0, 2.0));
+        assert_eq!(queue.drain().len(), 2);
+        assert!(queue.drain().is_empty());
+
+        queue.push(ClickEvent::Down(3.0, 4.0));
+        queue.push(ClickEvent::Up(3.0, 4.0));
+        assert_eq!(queue.drain().len(), 2);
+    }
+
+    /// The bug this guards: minifb drains every pending event inside one
+    /// `update()`, so a quick tap leaves the polled button at "up" and the whole
+    /// click vanishes. The queue has to hand over both edges in order instead.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sub_frame_tap_yields_both_edges() {
+        let queue = ClickQueue::default();
+        queue.push(ClickEvent::Down(10.0, 20.0));
+        queue.push(ClickEvent::Up(10.0, 20.0));
+
+        let events = queue.drain();
+        assert_eq!(
+            events.len(),
+            2,
+            "a tap shorter than a frame must not be lost"
+        );
+        assert!(matches!(events[0], ClickEvent::Down(x, y) if x == 10.0 && y == 20.0));
+        assert!(matches!(events[1], ClickEvent::Up(..)));
+        assert!(
+            queue.drain().is_empty(),
+            "draining must not replay the same tap"
+        );
+    }
 
     #[test]
     fn fast_scaler_fills_content_and_leaves_letterbox_clear() {

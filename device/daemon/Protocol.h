@@ -4,7 +4,7 @@
 #import <Foundation/Foundation.h>
 
 #define IOSPY_MAGIC            0x49435059u   // 'ICPY'
-#define IOSPY_PROTOCOL_VERSION 4
+#define IOSPY_PROTOCOL_VERSION 5
 #define IOSPY_HEADER_SIZE      32
 #define IOSPY_DEFAULT_PORT     27183
 #define IOSPY_FRAME_PORT       27184   // loopback channel between tweak and daemon
@@ -49,6 +49,11 @@ typedef NS_ENUM(uint16_t, IOSPYMessageType) {
     IOSPYMsgScreenInfo           = 41,
     IOSPYMsgSystemAction         = 50,
     IOSPYMsgKeyboardMode         = 51,   // [suppress:u8] hide/show the software keyboard
+    IOSPYMsgWifiMode             = 52,   // [enabled:u8] open/close the network listener
+    IOSPYMsgWifiInfoRequest      = 53,   // (empty) ask for the Wi-Fi state + pairing code
+    IOSPYMsgWifiInfo             = 54,   // D->H JSON: enabled/ listening/ pairing_code
+    IOSPYMsgWifiRotateCode       = 55,   // (empty) mint a new pairing code
+    IOSPYMsgWifiSetCode          = 56,   // H->D JSON {"pairing_code": "<hex>"} set it by hand
     IOSPYMsgPing                 = 60,
     IOSPYMsgPong                 = 61,
     IOSPYMsgError                = 70,

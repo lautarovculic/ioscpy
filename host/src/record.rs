@@ -81,11 +81,17 @@ impl Recorder {
         })
     }
 
+    /// Where the file is being written. Not read by the pipeline (the caller
+    /// already has the path it passed in), but part of the type's surface and used
+    /// by the tests below.
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// True once the track is open and frames are going into the file.
+    /// True once the track is open and frames are going into the file. Only the
+    /// tests ask; the pump tracks that state itself.
+    #[allow(dead_code)]
     pub fn is_recording(&self) -> bool {
         self.writer.is_some()
     }

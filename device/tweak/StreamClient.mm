@@ -52,6 +52,7 @@ static uint64_t clipHash(NSString *t) {
     dispatch_source_t _clipTimer;
     IOSPYH264Encoder *_encoder;    // created lazily on the capture queue
     uint8_t _codec;                // 0 = MJPEG, 1 = H.264 (host's request)
+    uint16_t _bitrateKbps;         // host's target rate, 0 = default
     BOOL _needKeyframe;            // force an H.264 keyframe on the next frame
 }
 
@@ -217,9 +218,17 @@ static uint64_t clipHash(NSString *t) {
         if (header.type == IOSPYMsgStartStream) {
             // The start command carries the codec the host wants (0/empty = MJPEG,
             // 1 = H.264). Force a keyframe so a freshly connected host can decode.
-            uint8_t codec = (payload.length >= 1) ? ((const uint8_t *)payload.bytes)[0] : 0;
+            const uint8_t *bytes = (const uint8_t *)payload.bytes;
+            uint8_t codec = (payload.length >= 1) ? bytes[0] : 0;
+            uint16_t kbps = 0;
+            if (payload.length >= 3) {
+                kbps = (uint16_t)((bytes[1] << 8) | bytes[2]);
+            }
+            NSLog(@"[ioscpyhook] start stream: codec %s, bitrate %u kbit/s",
+                  codec == IOSPY_VIDEO_CODEC_H264 ? "h264" : "mjpeg", (unsigned)kbps);
             dispatch_async(_captureQueue, ^{
                 self->_codec = codec;
+                self->_bitrateKbps = kbps;
                 self->_needKeyframe = YES;
                 [self startCapture];
             });
@@ -375,11 +384,17 @@ static NSData *makeVideoFrame(int width, int height, uint32_t flags, NSData *dat
     if (fps < 1) {
         fps = 1;
     }
+    // 0 means "use the default", chosen for a mirror: high enough to stay sharp,
+    // low enough that a keyframe cannot occupy the link for long.
+    static const uint16_t kDefaultBitrateKbps = 2500;
+    int kbps = _bitrateKbps ? _bitrateKbps : kDefaultBitrateKbps;
+
     BOOL isKey = NO;
     NSData *avcc = [_encoder encodeSurface:surface
                                      width:width
                                     height:height
                                        fps:fps
+                               bitrateKbps:kbps
                              forceKeyframe:_needKeyframe
                                   keyframe:&isKey];
     if (!avcc) {
@@ -395,7 +410,13 @@ static NSData *makeVideoFrame(int width, int height, uint32_t flags, NSData *dat
     if (isKey) {
         flags |= IOSPY_VIDEO_FLAG_KEYFRAME | IOSPY_VIDEO_FLAG_CONFIG;
     }
-    IOSPYWriteFrame(fd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO, 0,
+    // Wall-clock milliseconds in the header's seq field: the receiver subtracts
+    // its own clock to get the true end-to-end delay, which is the only way to
+    // measure it - a timestamp taken on receipt cannot see time spent in buffers.
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    uint64_t sent_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    IOSPYWriteFrame(fd, IOSPYMsgVideoFrame, IOSPY_CHANNEL_VIDEO, sent_ms,
                     makeVideoFrame(width, height, flags, avcc));
     return YES;
 }

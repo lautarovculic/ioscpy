@@ -15,7 +15,8 @@
 - (BOOL)tweakConnected;
 
 // Tell the tweak to begin capturing with a codec (0 = MJPEG, 1 = H.264) / stop.
-- (void)tellTweakStartCodec:(uint8_t)codec;
+/// codec: 0 = MJPEG, 1 = H.264. bitrateKbps: 0 for the tweak's default.
+- (void)tellTweakStartCodec:(uint8_t)codec bitrateKbps:(uint16_t)kbps;
 - (void)tellTweakStop;
 
 // Choose how incoming video frames reach the host. MJPEG (NO) keeps only the
@@ -30,6 +31,12 @@
 // direction (e.g. clipboard changes) can be relayed. The write lock is the
 // control server's per-connection lock, shared so writes don't interleave with
 // the video pump.
-- (void)setHostFd:(int)fd writeLock:(NSLock *)lock;
+// Take ownership of the host socket that receives video and clipboard frames.
+// Returns NO when another session already owns it, so a second connection cannot
+// steal the relay from the one that is streaming.
+- (BOOL)claimHostFd:(int)fd writeLock:(NSLock *)lock;
+
+// Give ownership back, but only if `fd` is still the owner.
+- (void)releaseHostFd:(int)fd;
 
 @end

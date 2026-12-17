@@ -4,24 +4,18 @@
 #import <sys/sysctl.h>
 
 IOSPYLayout IOSPYDetectLayout(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
+    // The prefix already encodes the layout: "" is rootful, "/var/jb" is rootless,
+    // and anything else is a dynamically rooted (roothide) bootstrap. No probing of
+    // writability or frameworks: those say nothing reliable about the layout, and
+    // jbroot() has already done the real work by resolving the prefix.
     NSString *prefix = IOSPYJBPrefix();
-
+    if (prefix.length == 0) {
+        return IOSPYLayoutRootful;
+    }
     if ([prefix isEqualToString:@"/var/jb"]) {
         return IOSPYLayoutRootless;
     }
-    if (prefix.length > 0) {
-        // Non-empty, non-standard prefix means a dynamic root.
-        return IOSPYLayoutRoothide;
-    }
-    // Empty prefix means the real root is writable. Check for either Substrate or
-    // ElleKit since recent palera1n ships ElleKit only.
-    if ([fm isWritableFileAtPath:@"/var"] &&
-        ([fm fileExistsAtPath:@"/Library/MobileSubstrate"] ||
-         [fm fileExistsAtPath:@"/usr/lib/libellekit.dylib"])) {
-        return IOSPYLayoutRootful;
-    }
-    return IOSPYLayoutUnknown;
+    return IOSPYLayoutRoothide;
 }
 
 NSString *IOSPYLayoutName(IOSPYLayout layout) {

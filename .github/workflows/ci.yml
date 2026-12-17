@@ -1,0 +1,306 @@
+name: ci
+
+# Three jobs, split by the machine they need rather than by what they test:
+#
+#   host        - the Rust CLI, everything Linux can check (fmt, clippy, tests,
+#                 release build), one runner per task so they run in parallel.
+#   device      - the three Theos packages, also on Linux: Theos supports it and
+#                 the iOS toolchain ships clang, lipo, ldid and vtool, so nothing
+#                 there needs Xcode. macOS runners on a private repo bill at 10x
+#                 and queue; a job that waits 15 minutes and gets cancelled is
+#                 worse than a slower machine that starts.
+#   host-macos  - the one thing that genuinely needs the macOS SDK: the host's
+#                 Objective-C window and decoder shims. Nothing is repeated from
+#                 the Linux host job.
+#
+# The device job is the one worth having: it is the only automated check that the
+# three schemes keep compiling after a change to shared code, and the per-scheme
+# iOS floor (daemon, tweak, and the Settings bundle's MinimumOSVersion, which is
+# rewritten at stage time and easy to bind to the wrong path) is easy to break
+# without noticing locally.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Supersede an in-flight run for the same ref. A pushed fix should not queue
+  # behind the build it replaces.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # No global RUSTFLAGS: `-D warnings` there also applies to dependencies, and one
+  # of them (block) trips an unrelated future-incompat cfg lint, which fails a build
+  # that is actually fine. Warnings are made fatal per command instead, via
+  # -- -D warnings, so only this crate is held to that standard.
+
+jobs:
+  host:
+    name: host (${{ matrix.task }})
+    # Everything that can be checked on Linux happens here, one runner per task so
+    # they run in parallel instead of serially on one machine. macOS runners are
+    # scarce (queue times are minutes), so nothing that Linux can do touches them.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [format, clippy, test, build]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+
+      - name: format
+        if: matrix.task == 'format'
+        working-directory: host
+        run: cargo fmt --check
+
+      - name: clippy
+        if: matrix.task == 'clippy'
+        working-directory: host
+        # -D warnings here, not in RUSTFLAGS: keeps dependencies out of it.
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: test
+        if: matrix.task == 'test'
+        working-directory: host
+        run: cargo test
+
+      - name: build
+        if: matrix.task == 'build'
+        working-directory: host
+        run: cargo build --release
+
+  device:
+    name: device (all schemes)
+    # Linux, not macOS. Theos builds iOS packages from Linux just as well (its
+    # installer supports it), and macOS runners on a private repo bill at 10x and
+    # queue: a job that waits 15 minutes for a runner and then gets cancelled is
+    # worse than a slower machine that actually starts. The iOS toolchain ships
+    # clang, lipo, ldid and vtool, so nothing here needs Xcode.
+    #
+    # Each scheme is built after `make clean`: the scheme decides the install
+    # prefix and the linked libraries, while object file names stay the same, so a
+    # stale `.theos/obj` from the previous scheme would be relinked against the
+    # wrong prefix and produce a package that installs to one layout while
+    # expecting another.
+    # Pinned, not ubuntu-latest: 24.04's runner image does not have `libxml2`
+    # under that name (renamed to libxml2-16 upstream), and Theos's dependency
+    # list asks for it. 22.04 is the LTS its installer is written against.
+    runs-on: ubuntu-22.04
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install dependencies
+        run: |
+          sudo apt-get update -qq
+          # build-essential/libxml2: what Theos needs to build its tools.
+          # fakeroot, rsync, xz-utils: how it stages and packs the deb.
+          # libtinfo6: the prebuilt clang in the iOS toolchain links against it.
+          # libplist-utils: Theos converts XML plists to binary at package time
+          # with plistutil. The toolchain ships one linked against a newer
+          # libplist than Ubuntu has, so take the distro's instead.
+          sudo apt-get install -y --no-install-recommends \
+            build-essential fakeroot rsync curl perl zip git libxml2 xz-utils libtinfo6 libplist-utils
+
+      - name: cache theos
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-roothide-${{ runner.os }}-${{ runner.arch }}-v2
+
+      - name: install theos
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # The roothide fork: it keeps rootful and rootless working, and the
+          # roothide scheme only exists in it.
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$THEOS"
+          test -x "$THEOS/bin/nic.pl" || { echo "::error::theos clone failed"; exit 1; }
+
+          # The iOS cross toolchain: clang, ld, lipo, ldid, vtool. The installer
+          # picks the same archive; doing it here keeps the versions pinned and
+          # the step cacheable.
+          ARCH=$(uname -m)
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-$ARCH.tar.xz" \
+            | tar -xJ -C "$THEOS/toolchain/"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang" || { echo "::error::toolchain missing"; exit 1; }
+
+          # A pinned SDK release. `install-sdk latest` asks api.github.com for the
+          # latest release, which is rate-limited on shared runner IPs; a fixed tag
+          # and asset name is one plain download and cannot drift.
+          curl -fsSL https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz \
+            | tar -xJ -C "$THEOS/sdks/"
+          test -d "$THEOS/sdks/iPhoneOS16.5.sdk" || { echo "::error::sdk missing"; exit 1; }
+          ls "$THEOS/sdks/"
+
+      - name: build and check every scheme
+        working-directory: device
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          # The toolchain's plistutil links a libplist Ubuntu does not have
+          # (libplist-2.0.so.4); the distro package is the one that works.
+          rm -f "$THEOS/toolchain/linux/iphone/bin/plistutil"
+
+          for scheme in rootful rootless roothide; do
+            echo "=== $scheme ==="
+            # The scheme is baked into the prefix and the linked libraries, not
+            # into object file names, so stale objects from the previous scheme
+            # must go.
+            make clean >/dev/null 2>&1 || true
+            rm -rf packages
+
+            if [ "$scheme" = "rootful" ]; then
+              # `rootful` is not a Theos scheme; it is the absence of one.
+              make package FINALPACKAGE=1
+            else
+              make package THEOS_PACKAGE_SCHEME="$scheme" FINALPACKAGE=1
+            fi
+
+            deb=$(ls -t packages/*.deb | head -1)
+            echo "package: $deb"
+
+            # A scheme mismatch is silent: the deb builds, then installs nowhere.
+            arch=$(dpkg-deb -f "$deb" Architecture)
+            echo "architecture: $arch"
+            case "$scheme" in
+              rootful)  want_arch=iphoneos-arm ;;
+              rootless) want_arch=iphoneos-arm64 ;;
+              roothide) want_arch=iphoneos-arm64e ;;
+            esac
+            [ "$arch" = "$want_arch" ] || \
+              { echo "::error::$scheme: expected $want_arch, got $arch"; exit 1; }
+
+            tmp=$(mktemp -d)
+            dpkg-deb -x "$deb" "$tmp"
+
+            # Rootful must stay at iOS 13 (it exists to reach checkra1n/palera1n
+            # devices, and 13.7 is now supported); rootless and roothide can't go
+            # below 15, the first release they exist for.
+            bin=$(find "$tmp" -type f -name ioscpyd 2>/dev/null | head -1)
+            [ -n "$bin" ] || { echo "::error::$scheme: ioscpyd not found in the package"; exit 1; }
+            minos=$(vtool -show-build "$bin" 2>/dev/null | awk '/minos/ {print $2; exit}')
+            echo "ioscpyd minos: $minos"
+            case "$scheme" in
+              rootful) want_minos=13.0 ;;
+              *)       want_minos=15.0 ;;
+            esac
+            [ "$minos" = "$want_minos" ] || \
+              { echo "::error::$scheme: expected ioscpyd minos $want_minos, got $minos"; exit 1; }
+
+            # The tweak is the one artifact whose absence is not loud: the
+            # aggregate build succeeds, the deb is produced, and the mirror just
+            # has no video because nothing was injected into SpringBoard. So
+            # assert the file exists, has the right architecture, and is not a
+            # left-over from another scheme.
+            hook=$(find "$tmp" -name ioscpyhook.dylib | head -1)
+            [ -n "$hook" ] || { echo "::error::$scheme: ioscpyhook.dylib not found in the package"; exit 1; }
+            echo "tweak: $hook"
+            hook_archs="arm64 arm64e"
+            got_archs=$(lipo -archs "$hook")
+            echo "tweak architectures: $got_archs"
+            for hook_arch in $hook_archs; do
+              case " $got_archs " in
+                *" $hook_arch "*) ;;
+                *) echo "::error::$scheme: expected $hook_arch in $got_archs"; exit 1 ;;
+              esac
+            done
+            hook_minos=$(vtool -show-build "$hook" 2>/dev/null | awk '/minos/ {print $2; exit}')
+            echo "tweak minos: $hook_minos"
+            [ "$hook_minos" = "$want_minos" ] || \
+              { echo "::error::$scheme: expected tweak minos $want_minos, got $hook_minos"; exit 1; }
+
+            # The Settings bundle hides its row on an OS below its
+            # MinimumOSVersion, and the value is rewritten per scheme at stage
+            # time - a rewrite that silently binds to the wrong path would ship a
+            # 13.0 floor on a scheme that starts at 15 and the row would vanish.
+            prefs=$(find "$tmp" -path '*IOSCPYPrefs.bundle/Info.plist' | head -1)
+            [ -n "$prefs" ] || { echo "::error::$scheme: prefs bundle missing"; exit 1; }
+            prefs_minos=$(python3 -c "import plistlib,sys; print(plistlib.load(open(sys.argv[1],'rb')).get('MinimumOSVersion'))" "$prefs")
+            echo "prefs minos: $prefs_minos"
+            [ "$prefs_minos" = "$want_minos" ] || \
+              { echo "::error::$scheme: expected prefs MinimumOSVersion $want_minos, got $prefs_minos"; exit 1; }
+
+            # Every scheme ships both slices in all four binaries: arm64 for A11
+            # and older devices (and arm64 processes), arm64e for A12 and newer,
+            # whose arm64e SpringBoard refuses to load an arm64 dylib. Rootful
+            # keeps the 13.0 floor on arm64 and allows 13.0 (old Linux toolchain)
+            # or 14.0 (Xcode's arm64e ABI) on arm64e; rootless and roothide are
+            # 15.0 on both.
+            ctl=$(find "$tmp" -type f -name ioscpyctl | head -1)
+            prefs_bin=$(find "$tmp" -type f -name IOSCPYPrefs | head -1)
+            if [ "$scheme" = "rootful" ]; then
+              allowed64e="13.0 14.0"
+            else
+              allowed64e="$want_minos"
+            fi
+            for f in "$bin" "$hook" "$ctl" "$prefs_bin"; do
+              [ -n "$f" ] && [ -f "$f" ] || \
+                { echo "::error::$scheme: artifact missing for architecture check"; exit 1; }
+              got=$(lipo -archs "$f")
+              for arch in arm64 arm64e; do
+                case " $got " in
+                  *" $arch "*) ;;
+                  *) echo "::error::$scheme: $(basename "$f") missing $arch slice ($got)"; exit 1 ;;
+                esac
+              done
+              got64=$(vtool -show-build -arch arm64 "$f" 2>/dev/null | awk '/minos/ {print $2; exit}')
+              got64e=$(vtool -show-build -arch arm64e "$f" 2>/dev/null | awk '/minos/ {print $2; exit}')
+              echo "$(basename "$f") minos: arm64=${got64:-none} arm64e=${got64e:-none}"
+              [ "$got64" = "$want_minos" ] || \
+                { echo "::error::$scheme: $(basename "$f") arm64 minos expected $want_minos, got ${got64:-none}"; exit 1; }
+              case " $allowed64e " in
+                *" $got64e "*) ;;
+                *) echo "::error::$scheme: $(basename "$f") arm64e minos expected one of $allowed64e, got ${got64e:-none}"; exit 1 ;;
+              esac
+            done
+            if [ "$scheme" = "rootful" ]; then
+              # Rootful is the only scheme that runs on iOS 14, where signed
+              # __objc_data auth-rebases make SpringBoard respring-loop. The
+              # build disables them; make sure none slipped into the package.
+              python3 packaging/patch_arm64e_fixups.py --check "$bin" "$ctl" "$hook" "$prefs_bin"
+            fi
+
+            mkdir -p "$GITHUB_WORKSPACE/debs/$scheme"
+            cp "$deb" "$GITHUB_WORKSPACE/debs/$scheme/"
+            rm -rf "$tmp"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ioscpy-device
+          path: debs/*/*.deb
+          if-no-files-found: error
+
+  host-macos:
+    name: host (macos)
+    # The only macOS job left: the host's window and decoder shims are
+    # Objective-C against the macOS SDK, which cannot be built anywhere else.
+    # Nothing is repeated here from the Linux `host` job.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+
+      - name: build
+        working-directory: host
+        run: cargo build --release

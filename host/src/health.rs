@@ -27,6 +27,15 @@ pub fn print_capabilities(ack: &HelloAck) {
         ack.daemon_version, ack.protocol_version
     );
     println!("  device      {}  (iOS {})", c.device_model, c.ios_version);
+    // The transport belongs with the device line: with both a cable and Wi-Fi
+    // available, which one is actually carrying this session is the first thing
+    // worth knowing when something feels slow (or unexpectedly fast).
+    let link = match c.transport.as_str() {
+        "wifi" => "Wi-Fi",
+        "usb" => "USB",
+        _ => "unknown",
+    };
+    println!("  link        {link}");
     println!(
         "  jailbreak   {} (prefix {})",
         c.jailbreak_layout,
@@ -62,13 +71,16 @@ enum Incoming {
 ///
 /// A separate thread does the blocking reads while this thread drives the keepalive
 /// and watches the pong deadline, so a silently dead peer still gets noticed.
+#[allow(clippy::too_many_arguments)]
 pub fn run_session(
     stream: TcpStream,
     stop: Arc<AtomicBool>,
     frame_sink: Option<FrameSlot>,
+    #[cfg(target_os = "macos")] surface_sink: Option<crate::window::SurfaceSlot>,
     input_rx: Option<&Receiver<InputFrame>>,
     clip_in: Option<&Sender<String>>,
     codec: u8,
+    bitrate_kbps: u16,
     suppress_keyboard: bool,
     record: Option<PathBuf>,
 ) -> Result<SessionEnd> {
@@ -76,15 +88,21 @@ pub fn run_session(
     let mut writer = stream.try_clone().context("clone control stream")?;
     let mut reader = stream.try_clone().context("clone control stream")?;
 
-    // Ask the daemon to start streaming once we have somewhere to show it. The
-    // one-byte payload picks the codec.
+    // Ask the daemon to start streaming once we have somewhere to show it.
+    // Payload: the codec byte, then the target bitrate as 2 big-endian bytes in
+    // kbit/s (0 = whatever the device uses by default).
     if frame_sink.is_some() {
+        let start = [
+            codec,
+            (bitrate_kbps >> 8) as u8,
+            (bitrate_kbps & 0xff) as u8,
+        ];
         let _ = protocol::write_frame(
             &mut writer,
             MessageType::StartStream,
             CHANNEL_CONTROL,
             0,
-            &[codec],
+            &start,
         );
     }
 
@@ -124,6 +142,14 @@ pub fn run_session(
         // keep latest and decode later). The decoder is built on the first H.264
         // frame, which carries SPS/PPS. JPEG stays stateless.
         let mut h264: Option<H264Decoder> = None;
+        let mut frames_seen = 0u64;
+        let mut last_frame_report = Instant::now();
+        let mut bytes_in_window = 0u64;
+        let mut max_frame = 0usize;
+        let mut key_frames = 0u32;
+        let mut latency_sum = 0.0f64;
+        let mut latency_max = 0.0f64;
+        let mut latency_count = 0u32;
         let mut recorder = recorder;
         loop {
             match protocol::read_frame(&mut reader) {
@@ -143,37 +169,139 @@ pub fn run_session(
                                     recorder = None;
                                 }
                             }
-                            if let Some(slot) = &sink {
-                                let decoded = if flags & protocol::VIDEO_FLAG_H264 != 0 {
+                            if frame.header.seq != 0 {
+                                // Milliseconds since the epoch when the device sent
+                                // this frame. The difference is the whole path.
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                if now_ms > frame.header.seq {
+                                    let age = (now_ms - frame.header.seq) as f64;
+                                    latency_sum += age;
+                                    latency_count += 1;
+                                    if age > latency_max {
+                                        latency_max = age;
+                                    }
+                                }
+                            }
+                            bytes_in_window += data.len() as u64;
+                            if data.len() > max_frame {
+                                max_frame = data.len();
+                            }
+                            if flags & protocol::VIDEO_FLAG_KEYFRAME != 0 {
+                                key_frames += 1;
+                            }
+                            // The mirror consumes GPU surfaces on macOS; everywhere
+                            // else, and for --record/--snapshot, frames take the
+                            // byte path below.
+                            #[cfg(target_os = "macos")]
+                            let surface_done = if let Some(sslot) = &surface_sink {
+                                // Mirror path: keep the picture on the GPU. Rotation
+                                // is applied by the renderer's viewport, not by
+                                // rewriting pixels.
+                                let turns =
+                                    video::upright_turns(protocol::video_orientation(flags));
+                                let frame = if flags & protocol::VIDEO_FLAG_H264 != 0 {
                                     if h264.is_none() {
                                         h264 = H264Decoder::new();
                                     }
-                                    match h264.as_mut().map(|d| d.decode(data)) {
-                                        Some(Decoded::Frame(f)) => Some(f),
-                                        Some(Decoded::Failed) | None => {
-                                            // Lost sync (or no decoder), ask for a
-                                            // fresh keyframe to recover.
+                                    match h264.as_mut().and_then(|d| d.decode_surface(data)) {
+                                        Some(surface) => Some(crate::window::SurfaceFrame {
+                                            width: width as usize,
+                                            height: height as usize,
+                                            surface,
+                                            turns,
+                                            received: std::time::Instant::now(),
+                                        }),
+                                        None => {
                                             reader_keyframe.store(true, Ordering::Relaxed);
                                             None
                                         }
-                                        Some(Decoded::Pending) => None,
                                     }
                                 } else {
-                                    // JPEG: latest-only, decoded here so the window
-                                    // just blits.
-                                    video::decode_jpeg(data)
+                                    // MJPEG has no surface form; decode to pixels and
+                                    // let the renderer take the CPU path for it.
+                                    video::decode_jpeg(data).map(|f| {
+                                        crate::window::SurfaceFrame::from_pixels(
+                                            f,
+                                            turns,
+                                            std::time::Instant::now(),
+                                        )
+                                    })
                                 };
-                                if let Some(f) = decoded {
-                                    // Capture is always portrait, so rotate it
-                                    // upright per the device's reported orientation.
-                                    let turns =
-                                        video::upright_turns(protocol::video_orientation(flags));
-                                    let f = video::rotate_cw(f, turns);
-                                    *slot.lock().unwrap() = Some(f);
+                                if let Some(f) = frame {
+                                    *sslot.lock().unwrap() = Some(f);
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let surface_done = false;
+                            if !surface_done {
+                                if let Some(slot) = &sink {
+                                    let decoded = if flags & protocol::VIDEO_FLAG_H264 != 0 {
+                                        if h264.is_none() {
+                                            h264 = H264Decoder::new();
+                                        }
+                                        match h264.as_mut().map(|d| d.decode(data)) {
+                                            Some(Decoded::Frame(f)) => Some(f),
+                                            Some(Decoded::Failed) | None => {
+                                                // Lost sync (or no decoder), ask for a
+                                                // fresh keyframe to recover.
+                                                reader_keyframe.store(true, Ordering::Relaxed);
+                                                None
+                                            }
+                                            Some(Decoded::Pending) => None,
+                                        }
+                                    } else {
+                                        // JPEG: latest-only, decoded here so the window
+                                        // just blits.
+                                        video::decode_jpeg(data)
+                                    };
+                                    if let Some(f) = decoded {
+                                        // Capture is always portrait, so rotate it
+                                        // upright per the device's reported orientation.
+                                        let turns = video::upright_turns(
+                                            protocol::video_orientation(flags),
+                                        );
+                                        let f = video::rotate_cw(f, turns);
+                                        *slot.lock().unwrap() = Some(f);
+                                    }
                                 }
                             }
                         }
                         reader_count.fetch_add(1, Ordering::Relaxed);
+                        frames_seen += 1;
+                        if last_frame_report.elapsed().as_secs() >= 2 {
+                            let avg_latency = if latency_count > 0 {
+                                latency_sum / latency_count as f64
+                            } else {
+                                0.0
+                            };
+                            if crate::logging::debug_enabled() {
+                                crate::info!(
+                                    "reader: {:.1} fps, {:.1} Mbit/s, max frame {} KB, {} keyframe(s), end-to-end {:.0} ms (max {:.0})",
+                                    frames_seen as f64 / last_frame_report.elapsed().as_secs_f64(),
+                                    bytes_in_window as f64 * 8.0
+                                        / last_frame_report.elapsed().as_secs_f64()
+                                        / 1e6,
+                                    max_frame / 1024,
+                                    key_frames,
+                                    avg_latency,
+                                    latency_max
+                                );
+                            }
+                            latency_sum = 0.0;
+                            latency_max = 0.0;
+                            latency_count = 0;
+                            frames_seen = 0;
+                            bytes_in_window = 0;
+                            max_frame = 0;
+                            key_frames = 0;
+                            last_frame_report = Instant::now();
+                        }
                     } else if tx.send(Incoming::Frame(frame)).is_err() {
                         break;
                     }
@@ -287,7 +415,7 @@ pub fn run_session(
                 Some(MessageType::ClipboardChanged) => {
                     // [flags:u8][utf8]; hand the text to the window thread, which
                     // owns the pasteboard and sync bookkeeping (and the main thread).
-                    if let (Some(tx), true) = (clip_in, frame.payload.len() >= 1) {
+                    if let (Some(tx), true) = (clip_in, !frame.payload.is_empty()) {
                         let text = String::from_utf8_lossy(&frame.payload[1..]).into_owned();
                         let _ = tx.send(text);
                     }

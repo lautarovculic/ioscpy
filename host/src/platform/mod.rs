@@ -21,6 +21,13 @@ pub fn cache_dir() -> Option<PathBuf> {
     imp::cache_dir()
 }
 
+/// Per-OS config directory for small persisted settings (the Wi-Fi pairing
+/// code). Created if missing. Kept separate from the cache dir so clearing a
+/// cache doesn't silently unpair the phone.
+pub fn config_dir() -> Option<PathBuf> {
+    imp::config_dir()
+}
+
 /// Human OS string for the `--debug` header.
 pub fn os_version() -> String {
     imp::os_version()
