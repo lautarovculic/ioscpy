@@ -279,16 +279,15 @@ jobs:
             # The tweak: the one artifact whose absence is silent.
             hook=$(find "$tmp" -name ioscpyhook.dylib | head -1)
             [ -n "$hook" ] || { echo "::error::$scheme: ioscpyhook.dylib not found"; exit 1; }
-            case "$scheme" in
-              roothide) hook_arch=arm64e ;;
-              *)        hook_arch=arm64 ;;
-            esac
-            got_arch=$(lipo -archs "$hook")
-            echo "tweak architecture: $got_arch"
-            case " $got_arch " in
-              *" $hook_arch "*) ;;
-              *) echo "::error::$scheme: expected $hook_arch in $got_arch"; exit 1 ;;
-            esac
+            hook_archs="arm64 arm64e"
+            got_archs=$(lipo -archs "$hook")
+            echo "tweak architectures: $got_archs"
+            for hook_arch in $hook_archs; do
+              case " $got_archs " in
+                *" $hook_arch "*) ;;
+                *) echo "::error::$scheme: expected $hook_arch in $got_archs"; exit 1 ;;
+              esac
+            done
             hook_minos=$(vtool -show-build "$hook" 2>/dev/null | awk '/minos/ {print $2; exit}')
             echo "tweak minos: $hook_minos"
             [ "$hook_minos" = "$want_minos" ] || \
@@ -302,6 +301,46 @@ jobs:
             echo "prefs minos: $prefs_minos"
             [ "$prefs_minos" = "$want_minos" ] || \
               { echo "::error::$scheme: expected prefs MinimumOSVersion $want_minos, got $prefs_minos"; exit 1; }
+
+            # Every scheme ships both slices in all four binaries: arm64 for A11
+            # and older devices (and arm64 processes), arm64e for A12 and newer,
+            # whose arm64e SpringBoard refuses to load an arm64 dylib. Rootful
+            # keeps the 13.0 floor on arm64 and allows 13.0 (old Linux toolchain)
+            # or 14.0 (Xcode's arm64e ABI) on arm64e; rootless and roothide are
+            # 15.0 on both.
+            ctl=$(find "$tmp" -type f -name ioscpyctl | head -1)
+            prefs_bin=$(find "$tmp" -type f -name IOSCPYPrefs | head -1)
+            if [ "$scheme" = "rootful" ]; then
+              allowed64e="13.0 14.0"
+            else
+              allowed64e="$want_minos"
+            fi
+            for f in "$bin" "$hook" "$ctl" "$prefs_bin"; do
+              [ -n "$f" ] && [ -f "$f" ] || \
+                { echo "::error::$scheme: artifact missing for architecture check"; exit 1; }
+              got=$(lipo -archs "$f")
+              for arch in arm64 arm64e; do
+                case " $got " in
+                  *" $arch "*) ;;
+                  *) echo "::error::$scheme: $(basename "$f") missing $arch slice ($got)"; exit 1 ;;
+                esac
+              done
+              got64=$(vtool -show-build -arch arm64 "$f" 2>/dev/null | awk '/minos/ {print $2; exit}')
+              got64e=$(vtool -show-build -arch arm64e "$f" 2>/dev/null | awk '/minos/ {print $2; exit}')
+              echo "$(basename "$f") minos: arm64=${got64:-none} arm64e=${got64e:-none}"
+              [ "$got64" = "$want_minos" ] || \
+                { echo "::error::$scheme: $(basename "$f") arm64 minos expected $want_minos, got ${got64:-none}"; exit 1; }
+              case " $allowed64e " in
+                *" $got64e "*) ;;
+                *) echo "::error::$scheme: $(basename "$f") arm64e minos expected one of $allowed64e, got ${got64e:-none}"; exit 1 ;;
+              esac
+            done
+            if [ "$scheme" = "rootful" ]; then
+              # Rootful is the only scheme that runs on iOS 14, where signed
+              # __objc_data auth-rebases make SpringBoard respring-loop. The
+              # build disables them; make sure none slipped into the package.
+              python3 packaging/patch_arm64e_fixups.py --check "$bin" "$ctl" "$hook" "$prefs_bin"
+            fi
 
             # The deb goes out as-is: it is what dpkg installs, and wrapping it in a
             # tarball only adds a step between the download and `dpkg -i`. Renamed

@@ -1,13 +1,16 @@
 # Jailbreak compatibility
 
-ioscpy targets iOS 14 and later across the common jailbreak layouts. All layout
-specific logic is confined to a single location, `device/jbcompat`, rather than
-distributed through the code.
+ioscpy targets iOS 13 and later on rootful jailbreaks, and iOS 15 and later on
+rootless and roothide. All layout specific logic is confined to a single
+location, `device/jbcompat`, rather than distributed through the code.
 
 The deployment floor is `IOSCPY_MIN_IOS` in `device/Makefile`, which every
-subproject inherits. It is 14.0 because iOS 14 on arm64 is a real, still-used
-target: rootful jailbreaks on A11 and older devices (checkra1n, palera1n) run there.
-Nothing in the tree calls an API newer than iOS 14 with no fallback:
+subproject inherits. Rootful keeps an iOS 13 floor for checkra1n and palera1n on
+A7-A11; rootless and roothide target iOS 15, the first release they exist for.
+Every scheme builds both arm64 and arm64e slices: arm64 for A11 and older devices
+(and arm64 processes), arm64e for A12 and newer devices, whose arm64e processes
+refuse to load an arm64 dylib. Nothing in the tree calls an API newer than iOS 13
+with no fallback:
 
 - The Settings pane uses `PSListController` and `PSSwitchCell` from
   Preferences.framework, both predating iOS 14, and `UIAlertController`.
@@ -44,6 +47,48 @@ On a roothide build the binary links
 fails to load**. Test roothide builds in place, under `<jbroot>/usr/bin/`, or you will
 get a false negative that looks like a missing library.
 
+## arm64e on iOS 14
+
+Every package ships both slices: arm64 for A11 and older devices (and any arm64
+process), arm64e for A12 and newer devices, whose SpringBoard runs as an arm64e
+process and refuses to load an arm64 dylib (`arm64 dylibs cannot be loaded into
+arm64e processes`). Rootful sets the 13.0 floor; its arm64 slice is 13.0 and its
+arm64e slice is 13.0 with the Linux toolchain or 14.0 with Xcode's newer arm64e
+ABI. Rootless and roothide are 15.0 on both slices.
+
+Rootful's arm64e slices also need a repair for iOS 14. The trigger on the compiler side
+is Apple Clang 21, first shipped with Xcode 26.4 (Swift 6.3, 24 March 2026): on
+arm64e it enables the Objective-C pointer-authentication flags
+(`-fptrauth-objc-class-ro`, `-fptrauth-objc-isa`, `-fptrauth-objc-interface-sel`)
+by default, regardless of deployment target. Upstream Clang 21.1.0 has the same
+defaults (PR #153722, merged 20 August 2025); Xcode 26.0-26.3 (Swift 6.2.x, Apple
+Clang 17) and the older clang in the Linux toolchain do not pass them, so their
+arm64e output carries no signed Objective-C pointers. Chained fixups themselves
+are older: ld64 enabled them by default in Xcode 13.3 for deployment targets at
+least iOS 13.4, and the new `ld_prime` shipped in Xcode 15 (ld-1015.7) and is
+ld-1115 in Xcode 16. The linker formats the signed pointers as arm64e
+`auth_rebase` chained fixups in `__objc_data` (`isa` and the `class_ro_t *`
+behind `class->data()`).
+
+iOS 14's dyld does not leave those slots in the form libobjc expects:
+`readClass()` then dereferences a pointer whose PAC diversity and key bits are
+still in place, the process crashes, and in SpringBoard that becomes an endless
+respring loop rather than a missing-library error.
+
+`device/Makefile` disables the Objective-C signing at the compiler
+(`-fno-ptrauth-objc-class-ro -fno-ptrauth-objc-isa -fno-ptrauth-objc-interface-sel`)
+for rootful builds, probing first because older clang releases do not know the
+options (and do not sign those pointers anyway). As a fallback,
+`device/packaging/patch_arm64e_fixups.py` rewrites any remaining `__objc_data`
+auth-rebases to ordinary rebases during `internal-stage`, and `device/Makefile`
+signs the patched binaries again with ldid (keeping `ioscpyd`'s entitlements),
+because the code signature covers the changed bytes. Rootless and roothide start
+at iOS 15, where signed metadata loads fine, so their arm64e slices are left
+alone. The CI device job checks that the shipped rootful binaries carry no
+`__objc_data` auth-rebases.
+
+Only rootful's arm64e slices are touched; arm64 never used PAC fixups.
+
 ## Detected at runtime
 
 - Injection framework: ElleKit, Substitute, or Substrate. ElleKit provides a
@@ -67,17 +112,20 @@ advertised.
 
 A separate package variant is published per layout, rather than a single package that
 rewrites itself at install time. One `device/control` and `device/layout` drive all
-three. `device/Makefile` picks the architecture and the iOS floor per scheme, and
-Theos relocates the install path under the active prefix:
+three. `device/Makefile` picks the iOS floor and package architecture per scheme (all
+three compile both arm64 and arm64e slices), and Theos relocates the install path
+under the active prefix:
 
 | scheme | arch | min iOS | package |
 | --- | --- | --- | --- |
-| (none) rootful | arm64 + arm64e | 14.0 | `iphoneos-arm` |
-| `rootless` | arm64 | 15.0 | `iphoneos-arm64` |
-| `roothide` | arm64e | 15.0 | `iphoneos-arm64e` |
+| (none) rootful | arm64 + arm64e | 13.0 | `iphoneos-arm` |
+| `rootless` | arm64 + arm64e | 15.0 | `iphoneos-arm64` |
+| `roothide` | arm64 + arm64e | 15.0 | `iphoneos-arm64e` |
 
-Rootful is the default and the only layout that reaches iOS 14, which is why it is
-still built.
+Rootful is the default and the only layout that reaches iOS 13 and 14.
+All schemes build both arm64 and arm64e so they load on A11-and-older devices and
+in A12-and-newer arm64e processes; rootful's arm64e slice is also what injects
+into SpringBoard on iOS 14.
 
 Always run `make clean` when changing scheme: the scheme changes the install prefix
 and the linked libraries but not the object file names, so a stale `.theos/obj` from
@@ -100,9 +148,8 @@ the `/var/jb` symlink, as the test unit does.
 The tested devices table is maintained in the root `README.md`, where contributors
 may add their results. The test unit, on which `/var/jb` points to
 `/private/preboot/.../jb-XXXX/procursus`, is roothide, and the same host binary and
-rootless package operate on it unchanged. Rootful runtime remains untested and
-requires a palera1n-rootful device; the package builds with the correct paths
-(`/usr/bin`, `Library/MobileSubstrate/DynamicLibraries`) and architecture.
+rootless package operate on it unchanged. Rootful has been exercised on an
+iPhone SE 2 (iPhone12,8) running iOS 14.7 with Taurine.
 
 Contributions that extend coverage to other iOS versions and jailbreaks are welcome.
 See the contribution note under "Tested devices" in the root `README.md`.

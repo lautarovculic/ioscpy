@@ -89,14 +89,32 @@ prefix detection to get wrong.
 
 | variant  | scheme       | prefix      | architecture     | min iOS | injection            |
 |----------|--------------|-------------|------------------|---------|----------------------|
-| rootful  | (none)       | `/`         | arm64 + arm64e   | 14.0    | Substrate or ElleKit |
-| rootless | `rootless`   | `/var/jb`   | arm64            | 15.0    | ElleKit              |
-| roothide | `roothide`   | random      | arm64e           | 15.0    | ElleKit              |
+| rootful  | (none)       | `/`         | arm64 + arm64e   | 13.0    | Substrate or ElleKit |
+| rootless | `rootless`   | `/var/jb`   | arm64 + arm64e   | 15.0    | ElleKit              |
+| roothide | `roothide`   | random      | arm64 + arm64e   | 15.0    | ElleKit              |
 
-One architecture per scheme because each installs on one kind of device: Theos would
-otherwise compile every source file twice and discard half at packaging time. Rootful
-keeps both because it is the layout that still reaches A11-and-older devices on iOS
-14, where arm64 and arm64e both occur.
+Every scheme builds both slices: arm64 for A11 and older devices (and arm64
+processes), arm64e for A12 and newer devices, whose arm64e processes (SpringBoard
+included) refuse to load an arm64 dylib. Rootful keeps the 13.0 floor on arm64 and
+allows 13.0 (old Linux toolchain) or 14.0 (Xcode's arm64e ABI) on arm64e; rootless
+and roothide are 15.0 on both.
+
+Those slots appear when the compiler signs the Objective-C class pointers, which
+Apple Clang 21 (Swift 6.3, first in Xcode 26.4) does by default on arm64e:
+`-fptrauth-objc-class-ro`, `-fptrauth-objc-isa` and
+`-fptrauth-objc-interface-sel`. On iOS 14 they crash SpringBoard, so for rootful
+builds `device/Makefile` passes the matching `-fno-` flags, probing first because
+older clang releases (Xcode 26.0-26.3 / Apple Clang 17, the Linux toolchain) do not
+know them and do not sign those pointers anyway. As a fallback, during
+`internal-stage` `packaging/patch_arm64e_fixups.py` rewrites any remaining
+`__objc_data` auth-rebases into plain rebases and the staged binaries are signed
+again with ldid (`ioscpyd` keeps its entitlements); iOS 14's dyld cannot complete
+those PAC fixups, and libobjc's `readClass()` crashes on the result — in
+SpringBoard, an endless respring loop. When nothing needed patching the staged
+binaries and their existing signatures are left untouched. Rootless and roothide
+run on iOS 15 and later, where signed metadata loads fine, so their arm64e slices
+keep the default signing. The CI device job checks every scheme ships both slices
+in all four binaries and the packaged rootful binaries have no auth-rebases left.
 
 A roothide build links `@loader_path/.jbroot/usr/lib/libroothide.dylib`, which
 resolves through `/usr/bin/.jbroot -> ../../.jbroot`. A binary copied out of its

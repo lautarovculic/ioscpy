@@ -48,6 +48,32 @@ A missing entry means PreferenceLoader or the package is incomplete; reinstall f
 your Sileo or Zebra repo. An empty pane with the row present means the bundle failed
 to load, which `idevicesyslog | grep IOSCPY` shows.
 
+## SpringBoard resprings after installing (iOS 14, rootful)
+
+The iPhone resprings in a loop with no crash report. On iOS 14 an arm64e
+SpringBoard needs the arm64e slice of the tweak, and Apple Clang 21 (Xcode 26.4+)
+signs the Objective-C class pointers in `__objc_data` by default; the linker
+encodes them as arm64e auth-rebase chained fixups, which iOS 14's dyld does not
+complete, so libobjc crashes in `readClass()` and SpringBoard is relaunched
+forever. `device/Makefile` passes `-fno-ptrauth-objc-class-ro -fno-ptrauth-objc-isa
+-fno-ptrauth-objc-interface-sel` to a compiler that accepts them, and falls back to
+rewriting any remaining slots and re-signing the staged binaries, so use a rootful
+`.deb` built from this tree rather than an older build. To check a package from the
+tree on the computer before installing it:
+
+```bash
+dpkg-deb -x ioscpy-<tag>-ios-rootful.deb /tmp/ioscpy-rootful
+python3 device/packaging/patch_arm64e_fixups.py --check \
+  /tmp/ioscpy-rootful/usr/bin/ioscpyd \
+  /tmp/ioscpy-rootful/usr/bin/ioscpyctl \
+  /tmp/ioscpy-rootful/Library/MobileSubstrate/DynamicLibraries/ioscpyhook.dylib \
+  /tmp/ioscpy-rootful/Library/PreferenceBundles/IOSCPYPrefs.bundle/IOSCPYPrefs
+```
+
+It exits non-zero if any slot remains. See
+[`jailbreak-compatibility.md`](jailbreak-compatibility.md#arm64e-on-ios-14) for the
+mechanism.
+
 ## `PAIRING_REQUIRED` over Wi-Fi
 
 The network listener only answers a peer that presents the phone's pairing code.

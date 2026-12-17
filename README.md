@@ -325,24 +325,27 @@ Devices:
 | roothide | iPhone10,3 | 16.7.10 | ElleKit |
 | roothide | iPhone14 | 16.3 | ------- |
 | rootless | iPhone13 | 15.5 | ElleKit |
+| rootful | iPhone12,8 | 14.7 | Substitute |
 
-The deployment floor is **iOS 14.0**. iOS 14 is included because rootful
-jailbreaks on A11 and older devices (checkra1n, palera1n) run there, and nothing in
-the tree calls an API newer than iOS 14 without a runtime fallback. The two features
-that do need a newer OS simply stay off below it: the blocking cross-app paste prompt
-(iOS 16+) and hardware-keyboard software-keyboard suppression (iOS 16+).
+The deployment floor is per scheme: **iOS 13** for rootful and **iOS 15** for
+rootless and roothide. Every scheme builds both arm64 and arm64e slices: arm64 for
+A11 and older devices, arm64e for A12 and newer devices, whose arm64e processes
+(SpringBoard included) refuse to load an arm64 dylib. Nothing in the tree calls an
+API newer than iOS 13 without a runtime fallback; the
+two features that need a newer OS stay off below it: the blocking cross-app paste
+prompt (iOS 16+) and hardware-keyboard software-keyboard suppression (iOS 16+).
 
-ioscpy is developed and tested on the devices above. I don't have a rootful device
-or every iOS version on hand, so coverage by layout is incomplete:
+ioscpy is developed and tested on the devices above. Coverage by layout is still
+incomplete for every iOS version:
 
 | layout   | status                                          |
 |----------|-------------------------------------------------|
 | rootless | builds; runs on the roothide unit via `/var/jb` |
 | roothide | working (rootless `.deb` via `/var/jb`)         |
-| rootful  | builds, targets iOS 14.0, layout validated; runtime not tested |
+| rootful  | working on iOS 14.7 (iPhone SE 2, Taurine)        |
 
 If you run ioscpy on a different iPhone, iOS version, or jailbreak, please help fill
-this in. Rootful on iOS 14 especially needs testing.
+this in. Rootful on iOS 13 still needs testing.
 
 - If it works, add a row with your device, iOS version, layout, and injection
   framework, and open a pull request.
