@@ -1,8 +1,11 @@
 # ioscpy
 
 ## ToDo
-- [ ] https://github.com/lautarovculic/ioscpy/issues/7
-- [ ] Research: Providing support for Windows with a GUI as well, installer (Reserved, Author will implement this fully)
+- [ ] Close issues.
+- [ ] MCP Server for make ioscpy agent-friendly.
+- [ ] GUI executable For Linux, with multiple devices selector. (Reserved, Author will implement this fully)
+- [ ] GUI executable For MacOS, with multiple devices selector. (Reserved, Author will implement this fully)
+- [ ] GUI executable For Windows, with multiple devices selector. (Reserved, Author will implement this fully)
 - [ ] Add Authentication & Authorization, also a notifiation in device that `ioscpy` is running (Reserved, Author will implement this fully)
 - [ ] Make `ioscpy` wireless (BLE, Wi-Fi) (Reserved, Author will implement this fully)
 - [ ] Custom Buttons Actions (Macros) (In phases, concept coming soon)
